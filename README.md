@@ -178,6 +178,31 @@ Hello from local test.'
   - **catch-all 规则不提供删除按钮**，直接提交其 ID 也会被拒绝。社区反馈显示规则接口删除 catch-all 会返回错误（code 2020），因此这里不提供删除，如需更改请在 Cloudflare 控制台处理。
 - 每次新建或删除后会重新读取列表，显示最新状态。所有操作都需要登录并通过 CSRF 校验，API Token 不会在页面中显示。
 
+### 验证码自动提取
+
+收信时，从主题和正文中提取关键词附近的 4–8 位数字作为验证码（关键词如 `验证码`、`校验码`、`code`、`OTP`、`verification`）。只有关键词附近有数字才会提取，不会把随机数字当作验证码。日期、时长、年份和 11 位手机号不会被识别为验证码。
+
+提取结果保存在邮件记录和摘要索引中。列表卡片和详情页会醒目显示验证码，并提供「复制验证码」按钮。旧邮件没有这个字段，页面会直接跳过，不影响显示。识别结果有误时，以原邮件为准。
+
+### 按收信地址筛选
+
+列表顶部的筛选条显示「全部」和索引中出现过的收信地址，括号内为邮件数。点击某个地址只显示发给它的邮件。筛选可以和搜索同时使用，筛选状态保存在 URL 的 `addr` 参数中，自动刷新和手动刷新都会保留。
+
+地址列表只读取摘要索引，不会扫描 KV。`/api/emails?addr=<地址>` 也支持同样的筛选。
+
+### 登录页 Turnstile 人机验证（可选）
+
+默认关闭。只有同时配置 `TURNSTILE_SITE_KEY`（变量）和 `TURNSTILE_SECRET_KEY`（secret）时，登录页才会显示 Turnstile 组件，并在服务端校验 token。校验失败、token 缺失或校验请求出错，都会拒绝登录，且不会检查密码。两者缺一个时，登录页与之前完全一致。
+
+开通步骤：
+
+1. 打开 Cloudflare 控制台 → **Turnstile** → **Add widget**。Hostname 填写收件箱的域名，例如 `ems.[xx.com]`。Widget mode 选择 Managed。
+2. 复制 **Site Key**，设置为变量 `TURNSTILE_SITE_KEY`。可以写在 `wrangler.jsonc` 的 `vars` 中，也可以在 Workers 控制台的 Variables 中设置。
+3. 复制 **Secret Key**，在项目目录执行 `npx wrangler secret put TURNSTILE_SECRET_KEY` 并粘贴。
+4. 执行 `npx wrangler deploy` 重新部署，然后打开 `https://ems.[xx.com]/login`，确认出现验证组件。
+
+注意：Turnstile 只作用于网页登录表单。Basic Auth（用于 `/api/*`）不经过 Turnstile。
+
 ## 邮件保留策略
 
 收件箱最多保留**最新 100 封**邮件。每封新邮件存入 KV 后，Worker 会检查总数，超出部分按收信时间从旧到新删除。
@@ -195,13 +220,13 @@ Hello from local test.'
 | GET | `/` | 收件箱网页（支持 `?q=关键词` 搜索） |
 | GET | `/mail/<id>` | 查看邮件全文 |
 | POST | `/mail/<id>` | 删除邮件（页面表单用） |
-| GET | `/api/emails` | JSON 列表（字段：id、from、to、subject、preview…；`fetchedAt` 为缓存生成时间） |
+| GET | `/api/emails` | JSON 列表（字段：id、from、to、subject、preview、code（验证码，可能为 null）…；支持 `?q=` 搜索和 `?addr=` 按收信地址筛选；`fetchedAt` 为缓存生成时间） |
 | GET | `/api/emails/<id>` | JSON 全文（含 text / html / headers / attachments 信息） |
 | DELETE | `/api/emails/<id>` | 删除邮件 |
 | GET | `/settings` | 域名邮箱设置页（需登录；未设置 `INBOX_PASSWORD` 时禁用） |
 | POST | `/settings` | 检查状态（`action=check`）、一键配置（`action=apply`，需 `confirm=1`）、新建邮箱（`action=create_address`）、删除邮箱（`action=delete_ask` 出确认页，`action=delete_rule` 且 `confirmDelete=1` 才真正删除）；需表单 CSRF 令牌 |
 | GET | `/login` | 登录页（未登录时跳转目标，支持 `?next=`、`?error=1`） |
-| POST | `/login` | 提交密码，成功后写入会话 Cookie 并跳转 |
+| POST | `/login` | 提交密码，成功后写入会话 Cookie 并跳转（启用 Turnstile 时需先通过人机验证） |
 | GET/POST | `/logout` | 清除会话 Cookie 并跳转登录页 |
 | GET | `/health` | 健康检查（无需登录） |
 

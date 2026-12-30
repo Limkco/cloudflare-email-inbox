@@ -22,6 +22,8 @@ import PostalMime from "postal-mime";
  *                  Worker custom domain. Never displayed. See README.
  * - CF_ACCOUNT_ID  (var, optional) account id; discovered from the zone if empty
  * - CF_ZONE_ID     (var, optional) zone id; looked up by domain if empty
+ * - TURNSTILE_SITE_KEY (var, optional) with TURNSTILE_SECRET_KEY (secret) turns on
+ *                  Turnstile on the login page. Both must be set. See README.
  */
 
 const KEY_PREFIX = "mail:";
@@ -77,6 +79,8 @@ export default {
       parseError,
       readAt: null,
     };
+
+    record.code = extractVerificationCode(record.subject, text);
 
     try {
       await env.MAILBOX.put(KEY_PREFIX + id, JSON.stringify(record));
@@ -147,7 +151,7 @@ export default {
               303,
             );
           }
-          return htmlResponse(renderLogin(url));
+          return htmlResponse(renderLogin(url, env), 200, { turnstile: turnstileEnabled(env) });
         }
         if (request.method === "POST") {
           return await handleLogin(request, env, url);
@@ -230,7 +234,8 @@ export default {
             console.error("Failed to mark email as read:", err);
           }
         }
-        return htmlResponse(renderDetail(record, showLogout));
+        const nonce = record.code ? newNonce() : "";
+        return htmlResponse(renderDetail(record, showLogout, nonce), 200, { scriptNonce: nonce });
       }
       if (mailMatch && request.method === "POST") {
         // Form-friendly delete from the UI.
@@ -369,21 +374,22 @@ async function currentGeneration(cache) {
   return "0";
 }
 
-function listCacheKey(generation, q) {
+function listCacheKey(generation, q, addr = "") {
   return new Request(
-    `${LIST_CACHE_HOST}/list?g=${encodeURIComponent(generation)}&q=${encodeURIComponent(q)}`,
+    `${LIST_CACHE_HOST}/list?g=${encodeURIComponent(generation)}&q=${encodeURIComponent(q)}&a=${encodeURIComponent(addr)}`,
   );
 }
 
 // Returns { fetchedAt, items } for the query in ?q=. ?force=1 bypasses the cache.
 async function getList(env, url) {
   const q = (url.searchParams.get("q") || "").trim();
+  const addr = (url.searchParams.get("addr") || "").trim().toLowerCase();
   const force = url.searchParams.get("force") === "1";
   const cache = listCache();
 
   let key = null;
   if (cache) {
-    key = listCacheKey(await currentGeneration(cache), q);
+    key = listCacheKey(await currentGeneration(cache), q, addr);
     if (!force) {
       try {
         const hit = await cache.match(key);
@@ -396,11 +402,20 @@ async function getList(env, url) {
 
   const all = await readIndex(env);
   const ql = q.toLowerCase();
-  const items = (ql
+  const matched = ql
     ? all.filter((i) => [i.subject, i.from, i.to, i.preview].join("\n").toLowerCase().includes(ql))
-    : all
-  ).slice(0, LIST_LIMIT);
-  const payload = { fetchedAt: new Date().toISOString(), items };
+    : all;
+  const items = (addr ? matched.filter((i) => summaryAddresses(i).includes(addr)) : matched).slice(
+    0,
+    LIST_LIMIT,
+  );
+  // total and addresses cover the whole index, not the filtered view.
+  const payload = {
+    fetchedAt: new Date().toISOString(),
+    items,
+    total: all.length,
+    addresses: addressCounts(all),
+  };
 
   if (cache && key) {
     try {
@@ -441,6 +456,39 @@ async function getRecord(env, id) {
   return env.MAILBOX.get(KEY_PREFIX + id, "json");
 }
 
+// Lower-cased recipient addresses of a record: envelope recipient plus To.
+function recipientAddresses(r) {
+  const out = [r.envelopeTo];
+  for (const a of Array.isArray(r.to) ? r.to : []) {
+    out.push(typeof a === "string" ? a : a?.address);
+  }
+  const clean = out
+    .filter(Boolean)
+    .map((a) => String(a).trim().toLowerCase())
+    .filter((a) => a.includes("@"));
+  return [...new Set(clean)];
+}
+
+// Addresses of a summary. Summaries written before `rcpt` existed fall back to
+// the To text, so the list never has to read individual records.
+function summaryAddresses(item) {
+  if (Array.isArray(item.rcpt)) return item.rcpt;
+  const found = String(item.to || "").match(/[^\s<>,;"']+@[^\s<>,;"']+/g) || [];
+  return [...new Set(found.map((a) => a.toLowerCase()))];
+}
+
+// Address chips: every recipient address in the index with its mail count.
+function addressCounts(items) {
+  const counts = new Map();
+  for (const i of items) {
+    for (const a of summaryAddresses(i)) counts.set(a, (counts.get(a) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([address, count]) => ({ address, count }))
+    .sort((x, y) => y.count - x.count || x.address.localeCompare(y.address))
+    .slice(0, 50);
+}
+
 function toSummary(r) {
   return {
     id: r.id,
@@ -452,6 +500,8 @@ function toSummary(r) {
     attachments: r.attachments?.length || 0,
     rawSize: r.rawSize ?? null,
     read: Boolean(r.readAt),
+    code: r.code || null,
+    rcpt: recipientAddresses(r),
   };
 }
 
@@ -485,9 +535,61 @@ async function handleBulkDelete(request, env, url) {
   return Response.redirect(new URL("/", url.origin), 303);
 }
 
+// Copy-to-clipboard for verification codes. Used on the list and detail pages,
+// both under a per-response nonce.
+const COPY_CODE_SCRIPT = `
+(function () {
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+  document.addEventListener("click", function (e) {
+    var btn = e.target && e.target.closest ? e.target.closest(".copy-code") : null;
+    if (!btn) return;
+    var code = btn.getAttribute("data-code") || "";
+    var label = btn.getAttribute("data-label") || btn.textContent;
+    btn.setAttribute("data-label", label);
+    function done(ok) {
+      btn.textContent = ok ? "已复制" : "复制失败，请手动选择";
+      setTimeout(function () { btn.textContent = label; }, 1500);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(code).then(function () { done(true); }, function () { done(fallbackCopy(code)); });
+    } else {
+      done(fallbackCopy(code));
+    }
+  });
+})();
+`;
+
+// Address filter chips: 全部 plus every recipient address found in the index.
+// Links keep ?q= so a search and an address filter can be combined.
+function addressFilterHtml(addresses, addr, q, total) {
+  if (!addresses.length) return "";
+  const link = (label, count, params, on) => {
+    const qs = new URLSearchParams(params).toString();
+    return `<a class="chip${on ? " on" : ""}" href="${escapeAttr("/" + (qs ? "?" + qs : ""))}">${escapeHtml(label)} <span class="chip-count">${count}</span></a>`;
+  };
+  const base = q ? { q } : {};
+  return `<nav class="addr-filter" aria-label="按收信地址筛选">
+    ${link("全部", total, base, !addr)}
+    ${addresses.map((a) => link(a.address, a.count, { ...base, addr: a.address }, addr === a.address)).join("")}
+  </nav>`;
+}
+
 async function renderList(env, url, showLogout = false, nonce = "") {
   const q = (url.searchParams.get("q") || "").trim();
-  const { fetchedAt, items: records } = await getList(env, url);
+  const addr = (url.searchParams.get("addr") || "").trim().toLowerCase();
+  const { fetchedAt, items: records, total = null, addresses = [] } = await getList(env, url);
   const csrf = await csrfToken(env);
 
   const items = records
@@ -496,6 +598,9 @@ async function renderList(env, url, showLogout = false, nonce = "") {
       const att =
         r.attachments > 0 ? `<span class="badge">附件 ${r.attachments}</span>` : "";
       const unread = !r.read;
+      const codeRow = r.code
+        ? `<div class="code-row"><span class="code">${escapeHtml(r.code)}</span><button type="button" class="copy-code" data-code="${escapeAttr(r.code)}">复制验证码</button></div>`
+        : "";
       return `<article class="card${unread ? " unread" : " read"}">
         <label class="pick"><input type="checkbox" class="pick-box" value="${escapeAttr(r.id)}" /> 选择</label>
         <div class="card-head">
@@ -507,6 +612,7 @@ async function renderList(env, url, showLogout = false, nonce = "") {
           <span>${escapeHtml(formatDate(r.receivedAt))}</span>
         </div>
         <p class="preview">${escapeHtml(r.preview)}</p>
+        ${codeRow}
         <div class="actions">
           <a href="${escapeAttr(href)}">查看全文</a>
           <form method="post" action="${escapeAttr(href)}" class="inline-form">
@@ -521,10 +627,16 @@ async function renderList(env, url, showLogout = false, nonce = "") {
       <h2>收件箱是空的</h2>
       <p>配置好 Email Routing 后，发送一封测试邮件到该地址，邮件就会出现在这里。</p>
     </div>`;
+  const emptyAddr = `<div class="empty">
+      <h2>没有符合条件的邮件</h2>
+      <p>地址 ${escapeHtml(addr)} ${q ? `中搜索「${escapeHtml(q)}」` : ""}下没有邮件。</p>
+    </div>`;
 
   const refreshParams = new URLSearchParams();
   if (q) refreshParams.set("q", q);
+  if (addr) refreshParams.set("addr", addr);
   refreshParams.set("force", "1");
+  const clearHref = addr ? "/?addr=" + encodeURIComponent(addr) : "/";
   const fetchedMs = Date.parse(fetchedAt) || Date.now();
 
   return page("收件箱", `
@@ -544,11 +656,13 @@ async function renderList(env, url, showLogout = false, nonce = "") {
     </div>
     <form method="get" action="/" class="search">
       <input id="search-q" type="search" name="q" value="${escapeAttr(q)}" placeholder="搜索主题、发件人或正文…" />
+      ${addr ? `<input type="hidden" name="addr" value="${escapeAttr(addr)}" />` : ""}
       <button type="submit">搜索</button>
-      ${q ? `<a href="/">清除搜索</a>` : ""}
+      ${q ? `<a href="${escapeAttr(clearHref)}">清除搜索</a>` : ""}
     </form>
-    ${records.length ? `<section class="list">${items}</section>` : empty}
-  `, { logout: showLogout, script: nonce ? LIST_SCRIPT : "", scriptNonce: nonce });
+    ${addressFilterHtml(addresses, addr, q, total ?? records.length)}
+    ${records.length ? `<section class="list">${items}</section>` : addr ? emptyAddr : empty}
+  `, { logout: showLogout, script: nonce ? LIST_SCRIPT + COPY_CODE_SCRIPT : "", scriptNonce: nonce });
 }
 
 // Client-side behaviour for the list page only. Runs under a per-response nonce.
@@ -630,7 +744,11 @@ const LIST_SCRIPT = `
     submitBulk("/bulk-delete", ids);
   });
   if (clearBtn) clearBtn.addEventListener("click", function () {
-    if (!confirm("确定清空收件箱全部邮件？此操作不可恢复。")) return;
+    var filtered = new URL(location.href).searchParams.get("addr");
+    var warn = filtered
+      ? "当前是按地址筛选的视图，清空会删除收件箱全部邮件（不只是当前视图）。确定清空？"
+      : "确定清空收件箱全部邮件？此操作不可恢复。";
+    if (!confirm(warn)) return;
     submitBulk("/clear-all", []);
   });
   syncBulk();
@@ -642,7 +760,7 @@ const LIST_SCRIPT = `
 })();
 `;
 
-function renderDetail(r, showLogout = false) {
+function renderDetail(r, showLogout = false, nonce = "") {
   const attachments = (r.attachments || []).length
     ? `<h2>附件</h2><ul class="attachments">${r.attachments
         .map(
@@ -667,10 +785,18 @@ function renderDetail(r, showLogout = false) {
     ? `<div class="warning">邮件解析出现问题：${escapeHtml(r.parseError)}。以下为尽力恢复的内容。</div>`
     : "";
 
+  const codeBox = r.code
+    ? `<div class="code-box">
+      <div><div class="muted">验证码</div><div class="code code-big">${escapeHtml(r.code)}</div></div>
+      <button type="button" class="copy-code" data-code="${escapeAttr(r.code)}">复制验证码</button>
+    </div>`
+    : "";
+
   return page(escapeHtml(r.subject || "(无主题)"), `
     <p><a href="/">← 返回收件箱</a></p>
     <h1 class="detail-subject">${escapeHtml(r.subject || "(无主题)")}</h1>
     ${parseWarning}
+    ${codeBox}
     <table class="meta-table">
       <tr><th>发件人</th><td>${escapeHtml(addressText(r.from) || r.envelopeFrom || "-")}</td></tr>
       <tr><th>收件人</th><td>${escapeHtml(recipientsText(r.to) || r.envelopeTo || "-")}</td></tr>
@@ -686,7 +812,7 @@ function renderDetail(r, showLogout = false) {
       <button type="submit" class="danger">删除这封邮件</button>
     </form>
     ${headers ? `<details><summary>原始邮件头</summary><table class="meta-table">${headers}</table></details>` : ""}
-  `, { logout: showLogout });
+  `, { logout: showLogout, script: r.code && nonce ? COPY_CODE_SCRIPT : "", scriptNonce: nonce });
 }
 
 function renderNotFound(message = "页面不存在。") {
@@ -766,6 +892,17 @@ function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" }
   .meta-table th, .meta-table td { text-align: left; padding: 10px 14px; border-bottom: 1px solid #eef2f7; font-size: 14px; vertical-align: top; word-break: break-word; }
   .meta-table th { width: 120px; color: #64748b; font-weight: 600; background: #f8fafc; }
   .mail-frame { display: block; width: 100%; height: 70vh; border: 1px solid #ddd; border-radius: 8px; background: #fff; }
+  .code-row, .code-box { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .code-row { margin: 8px 0 0; }
+  .code-box { justify-content: space-between; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 12px; padding: 14px 18px; margin: 12px 0; }
+  .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 18px; font-weight: 700; letter-spacing: .12em; color: #047857; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; padding: 4px 10px; }
+  .code-big { font-size: 28px; padding: 6px 14px; }
+  .copy-code { background: #059669; }
+  .addr-filter { display: flex; gap: 8px; flex-wrap: wrap; margin: -6px 0 18px; }
+  .chip { display: inline-flex; gap: 6px; align-items: center; padding: 5px 12px; border-radius: 999px; border: 1px solid #cbd5e1; background: #fff; color: #334155; text-decoration: none; font-size: 13px; }
+  .chip.on { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .chip-count { opacity: .75; }
+  .turnstile-box { margin: 4px 0 12px; }
   .body { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px; white-space: pre-wrap; word-break: break-word; font: inherit; line-height: 1.7; }
   .muted { color: #64748b; font-size: 13px; }
   .attachments li { margin: 6px 0; word-break: break-all; }
@@ -895,18 +1032,29 @@ async function handleLogin(request, env, url) {
   }
   let password = "";
   let next = "/";
+  let captchaToken = "";
   try {
     const form = await request.formData();
     password = String(form.get("password") ?? "");
     next = safeNext(form.get("next"));
+    captchaToken = String(form.get("cf-turnstile-response") ?? "");
   } catch {
     password = "";
   }
-  if (!safeEqual(password, env.INBOX_PASSWORD)) {
+
+  const loginRedirect = (error) => {
     const loginUrl = new URL("/login", url.origin);
-    loginUrl.searchParams.set("error", "1");
+    loginUrl.searchParams.set("error", error);
     if (next !== "/") loginUrl.searchParams.set("next", next);
     return Response.redirect(loginUrl, 303);
+  };
+
+  // Turnstile is checked first, so a bot never gets to try passwords.
+  if (turnstileEnabled(env) && !(await verifyTurnstile(env, captchaToken, request))) {
+    return loginRedirect("captcha");
+  }
+  if (!safeEqual(password, env.INBOX_PASSWORD)) {
+    return loginRedirect("1");
   }
   const expiresMs = Date.now() + SESSION_TTL_SECONDS * 1000;
   const cookie = `${expiresMs}.${await signSession(env.INBOX_PASSWORD, expiresMs)}`;
@@ -917,6 +1065,34 @@ async function handleLogin(request, env, url) {
       "Set-Cookie": buildSessionCookie(cookie, SESSION_TTL_SECONDS, url.protocol === "https:"),
     },
   });
+}
+
+/* ----------------------------- Turnstile (optional) ----------------------------- */
+
+const TURNSTILE_HOST = "https://challenges.cloudflare.com";
+const TURNSTILE_SCRIPT = `${TURNSTILE_HOST}/turnstile/v0/api.js`;
+const TURNSTILE_VERIFY_URL = `${TURNSTILE_HOST}/turnstile/v0/siteverify`;
+
+// On only when both the site key (var) and the secret key (secret) are set.
+function turnstileEnabled(env) {
+  return Boolean(env?.TURNSTILE_SITE_KEY && env?.TURNSTILE_SECRET_KEY);
+}
+
+// Fails closed: a missing token, a rejected token, or a network error all
+// return false. The client IP is sent as Cloudflare documents for siteverify.
+async function verifyTurnstile(env, token, request) {
+  if (!token) return false;
+  const body = new URLSearchParams({ secret: env.TURNSTILE_SECRET_KEY, response: token });
+  const ip = request.headers.get("CF-Connecting-IP");
+  if (ip) body.set("remoteip", ip);
+  try {
+    const res = await fetch(TURNSTILE_VERIFY_URL, { method: "POST", body });
+    const data = await res.json();
+    return data?.success === true;
+  } catch (err) {
+    console.error("Turnstile verification request failed:", err);
+    return false;
+  }
 }
 
 function clearSession(url, env) {
@@ -942,11 +1118,18 @@ function redirectToLogin(url) {
   return Response.redirect(loginUrl, 303);
 }
 
-function renderLogin(url) {
+function renderLogin(url, env = {}) {
   const error = url.searchParams.get("error");
   const next = safeNext(url.searchParams.get("next"));
-  const errorHtml = error
-    ? `<div class="warning" role="alert">密码错误，请重新输入。</div>`
+  const errorText =
+    error === "captcha"
+      ? "人机验证失败或已过期，请重试。"
+      : error
+        ? "密码错误，请重新输入。"
+        : "";
+  const errorHtml = errorText ? `<div class="warning" role="alert">${errorText}</div>` : "";
+  const captcha = turnstileEnabled(env)
+    ? `<div class="turnstile-box"><script src="${TURNSTILE_SCRIPT}" async defer></script><div class="cf-turnstile" data-sitekey="${escapeAttr(env.TURNSTILE_SITE_KEY)}"></div></div>`
     : "";
   return page("登录", `
     <div class="login-box">
@@ -957,6 +1140,7 @@ function renderLogin(url) {
         <input type="hidden" name="next" value="${escapeAttr(next)}" />
         <label for="password">密码</label>
         <input type="password" id="password" name="password" autocomplete="current-password" required autofocus />
+        ${captcha}
         <button type="submit">登录</button>
       </form>
     </div>
@@ -1898,12 +2082,12 @@ function json(data, status = 200) {
   });
 }
 
-function htmlResponse(html, status = 200, { scriptNonce = "" } = {}) {
+function htmlResponse(html, status = 200, { scriptNonce = "", turnstile = false } = {}) {
   const directives = [
     "default-src 'none'",
     "style-src 'unsafe-inline'",
     "img-src https: data:",
-    "frame-src 'self'",
+    `frame-src 'self'${turnstile ? " " + TURNSTILE_HOST : ""}`,
     "form-action 'self'",
     "base-uri 'none'",
   ];
@@ -1911,6 +2095,8 @@ function htmlResponse(html, status = 200, { scriptNonce = "" } = {}) {
   // per-response nonce. Mail content is always HTML-escaped, so it can't inject.
   const nonce = scriptNonce || (html.match(/<script nonce="([A-Za-z0-9]+)">/) || [])[1] || "";
   if (nonce) directives.splice(1, 0, `script-src 'nonce-${nonce}'`);
+  // Login page only, and only when Turnstile is configured: its script and iframe come from Cloudflare.
+  if (turnstile) directives.splice(1, 0, `script-src ${TURNSTILE_HOST}`);
   return new Response(html, {
     status,
     headers: {
@@ -1998,6 +2184,45 @@ function formatBytes(n) {
     i++;
   }
   return `${v >= 10 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+/* ------------------------------ verification codes ---------------------------- */
+
+// Words that sit next to a verification code. Matched case-insensitively.
+const CODE_WORDS =
+  "验证码|校验码|验证代码|动态码|安全码|确认码|激活码|登录码|一次性密码|verification|verify|one[- ]?time|passcode|\\botp\\b|\\bcode\\b|\\bpin\\b";
+// Keyword first: "验证码：123456", "your code is 123456".
+// The gap may not contain digits, slashes, '=', '&', '?' or '#', so numbers
+// inside URLs (?code=ABC&id=12345) are not picked up.
+const CODE_AFTER_WORD = new RegExp(
+  `(?:${CODE_WORDS})[^\\d/=&?#]{0,20}?(?<!\\d)(\\d{4,8})(?!\\d)`,
+  "gi",
+);
+// Digits first: "123456 是您的登录验证码".
+const CODE_BEFORE_WORD = new RegExp(
+  `(?<!\\d)(\\d{4,8})(?!\\d)[^\\d/=&?#]{0,10}?(?:${CODE_WORDS})`,
+  "gi",
+);
+// A number followed by a unit, or by "-12" / "/12" / ":30", is a date, time,
+// amount or count, not a code. Phone numbers have 11 digits and never match.
+const NOT_A_CODE_AFTER = /^\s*[年月日号时分秒元%位个次]|^[-\/.:]\d/;
+
+// Returns the first 4-8 digit code found near a keyword in the subject, then in
+// the text. Returns null when nothing looks like a code. Without a keyword
+// nothing is returned, so order numbers and similar are never shown as codes.
+export function extractVerificationCode(subject, text) {
+  const haystacks = [String(subject || ""), String(text || "").slice(0, 5000)];
+  for (const hay of haystacks) {
+    for (const re of [CODE_AFTER_WORD, CODE_BEFORE_WORD]) {
+      for (const m of hay.matchAll(re)) {
+        const digits = m[1];
+        const digitsEnd = re === CODE_AFTER_WORD ? m.index + m[0].length : m.index + digits.length;
+        if (NOT_A_CODE_AFTER.test(hay.slice(digitsEnd, digitsEnd + 4))) continue;
+        return digits;
+      }
+    }
+  }
+  return null;
 }
 
 function htmlToText(html) {
