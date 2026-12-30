@@ -374,22 +374,21 @@ async function currentGeneration(cache) {
   return "0";
 }
 
-function listCacheKey(generation, q, addr = "") {
+function listCacheKey(generation, q) {
   return new Request(
-    `${LIST_CACHE_HOST}/list?g=${encodeURIComponent(generation)}&q=${encodeURIComponent(q)}&a=${encodeURIComponent(addr)}`,
+    `${LIST_CACHE_HOST}/list?g=${encodeURIComponent(generation)}&q=${encodeURIComponent(q)}`,
   );
 }
 
 // Returns { fetchedAt, items } for the query in ?q=. ?force=1 bypasses the cache.
 async function getList(env, url) {
   const q = (url.searchParams.get("q") || "").trim();
-  const addr = (url.searchParams.get("addr") || "").trim().toLowerCase();
   const force = url.searchParams.get("force") === "1";
   const cache = listCache();
 
   let key = null;
   if (cache) {
-    key = listCacheKey(await currentGeneration(cache), q, addr);
+    key = listCacheKey(await currentGeneration(cache), q);
     if (!force) {
       try {
         const hit = await cache.match(key);
@@ -402,20 +401,11 @@ async function getList(env, url) {
 
   const all = await readIndex(env);
   const ql = q.toLowerCase();
-  const matched = ql
+  const items = (ql
     ? all.filter((i) => [i.subject, i.from, i.to, i.preview].join("\n").toLowerCase().includes(ql))
-    : all;
-  const items = (addr ? matched.filter((i) => summaryAddresses(i).includes(addr)) : matched).slice(
-    0,
-    LIST_LIMIT,
-  );
-  // total and addresses cover the whole index, not the filtered view.
-  const payload = {
-    fetchedAt: new Date().toISOString(),
-    items,
-    total: all.length,
-    addresses: addressCounts(all),
-  };
+    : all
+  ).slice(0, LIST_LIMIT);
+  const payload = { fetchedAt: new Date().toISOString(), items };
 
   if (cache && key) {
     try {
@@ -456,39 +446,6 @@ async function getRecord(env, id) {
   return env.MAILBOX.get(KEY_PREFIX + id, "json");
 }
 
-// Lower-cased recipient addresses of a record: envelope recipient plus To.
-function recipientAddresses(r) {
-  const out = [r.envelopeTo];
-  for (const a of Array.isArray(r.to) ? r.to : []) {
-    out.push(typeof a === "string" ? a : a?.address);
-  }
-  const clean = out
-    .filter(Boolean)
-    .map((a) => String(a).trim().toLowerCase())
-    .filter((a) => a.includes("@"));
-  return [...new Set(clean)];
-}
-
-// Addresses of a summary. Summaries written before `rcpt` existed fall back to
-// the To text, so the list never has to read individual records.
-function summaryAddresses(item) {
-  if (Array.isArray(item.rcpt)) return item.rcpt;
-  const found = String(item.to || "").match(/[^\s<>,;"']+@[^\s<>,;"']+/g) || [];
-  return [...new Set(found.map((a) => a.toLowerCase()))];
-}
-
-// Address chips: every recipient address in the index with its mail count.
-function addressCounts(items) {
-  const counts = new Map();
-  for (const i of items) {
-    for (const a of summaryAddresses(i)) counts.set(a, (counts.get(a) || 0) + 1);
-  }
-  return [...counts.entries()]
-    .map(([address, count]) => ({ address, count }))
-    .sort((x, y) => y.count - x.count || x.address.localeCompare(y.address))
-    .slice(0, 50);
-}
-
 function toSummary(r) {
   return {
     id: r.id,
@@ -501,7 +458,6 @@ function toSummary(r) {
     rawSize: r.rawSize ?? null,
     read: Boolean(r.readAt),
     code: r.code || null,
-    rcpt: recipientAddresses(r),
   };
 }
 
@@ -571,25 +527,9 @@ const COPY_CODE_SCRIPT = `
 })();
 `;
 
-// Address filter chips: 全部 plus every recipient address found in the index.
-// Links keep ?q= so a search and an address filter can be combined.
-function addressFilterHtml(addresses, addr, q, total) {
-  if (!addresses.length) return "";
-  const link = (label, count, params, on) => {
-    const qs = new URLSearchParams(params).toString();
-    return `<a class="chip${on ? " on" : ""}" href="${escapeAttr("/" + (qs ? "?" + qs : ""))}">${escapeHtml(label)} <span class="chip-count">${count}</span></a>`;
-  };
-  const base = q ? { q } : {};
-  return `<nav class="addr-filter" aria-label="按收信地址筛选">
-    ${link("全部", total, base, !addr)}
-    ${addresses.map((a) => link(a.address, a.count, { ...base, addr: a.address }, addr === a.address)).join("")}
-  </nav>`;
-}
-
 async function renderList(env, url, showLogout = false, nonce = "") {
   const q = (url.searchParams.get("q") || "").trim();
-  const addr = (url.searchParams.get("addr") || "").trim().toLowerCase();
-  const { fetchedAt, items: records, total = null, addresses = [] } = await getList(env, url);
+  const { fetchedAt, items: records } = await getList(env, url);
   const csrf = await csrfToken(env);
 
   const items = records
@@ -627,16 +567,9 @@ async function renderList(env, url, showLogout = false, nonce = "") {
       <h2>收件箱是空的</h2>
       <p>配置好 Email Routing 后，发送一封测试邮件到该地址，邮件就会出现在这里。</p>
     </div>`;
-  const emptyAddr = `<div class="empty">
-      <h2>没有符合条件的邮件</h2>
-      <p>地址 ${escapeHtml(addr)} ${q ? `中搜索「${escapeHtml(q)}」` : ""}下没有邮件。</p>
-    </div>`;
-
   const refreshParams = new URLSearchParams();
   if (q) refreshParams.set("q", q);
-  if (addr) refreshParams.set("addr", addr);
   refreshParams.set("force", "1");
-  const clearHref = addr ? "/?addr=" + encodeURIComponent(addr) : "/";
   const fetchedMs = Date.parse(fetchedAt) || Date.now();
 
   return page("收件箱", `
@@ -656,12 +589,10 @@ async function renderList(env, url, showLogout = false, nonce = "") {
     </div>
     <form method="get" action="/" class="search">
       <input id="search-q" type="search" name="q" value="${escapeAttr(q)}" placeholder="搜索主题、发件人或正文…" />
-      ${addr ? `<input type="hidden" name="addr" value="${escapeAttr(addr)}" />` : ""}
       <button type="submit">搜索</button>
-      ${q ? `<a href="${escapeAttr(clearHref)}">清除搜索</a>` : ""}
+      ${q ? `<a href="/">清除搜索</a>` : ""}
     </form>
-    ${addressFilterHtml(addresses, addr, q, total ?? records.length)}
-    ${records.length ? `<section class="list">${items}</section>` : addr ? emptyAddr : empty}
+    ${records.length ? `<section class="list">${items}</section>` : empty}
   `, { logout: showLogout, script: nonce ? LIST_SCRIPT + COPY_CODE_SCRIPT : "", scriptNonce: nonce });
 }
 
@@ -744,11 +675,7 @@ const LIST_SCRIPT = `
     submitBulk("/bulk-delete", ids);
   });
   if (clearBtn) clearBtn.addEventListener("click", function () {
-    var filtered = new URL(location.href).searchParams.get("addr");
-    var warn = filtered
-      ? "当前是按地址筛选的视图，清空会删除收件箱全部邮件（不只是当前视图）。确定清空？"
-      : "确定清空收件箱全部邮件？此操作不可恢复。";
-    if (!confirm(warn)) return;
+    if (!confirm("确定清空收件箱全部邮件？此操作不可恢复。")) return;
     submitBulk("/clear-all", []);
   });
   syncBulk();
@@ -898,10 +825,6 @@ function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" }
   .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 18px; font-weight: 700; letter-spacing: .12em; color: #047857; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; padding: 4px 10px; }
   .code-big { font-size: 28px; padding: 6px 14px; }
   .copy-code { background: #059669; }
-  .addr-filter { display: flex; gap: 8px; flex-wrap: wrap; margin: -6px 0 18px; }
-  .chip { display: inline-flex; gap: 6px; align-items: center; padding: 5px 12px; border-radius: 999px; border: 1px solid #cbd5e1; background: #fff; color: #334155; text-decoration: none; font-size: 13px; }
-  .chip.on { background: #2563eb; border-color: #2563eb; color: #fff; }
-  .chip-count { opacity: .75; }
   .turnstile-box { margin: 4px 0 12px; }
   .body { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px; white-space: pre-wrap; word-break: break-word; font: inherit; line-height: 1.7; }
   .muted { color: #64748b; font-size: 13px; }
