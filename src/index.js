@@ -658,6 +658,11 @@ function renderDetail(r, showLogout = false) {
     .join("");
 
   const bodyText = r.text || (r.html ? htmlToText(r.html) : "") || "(这封邮件没有可显示的文本正文)";
+  // HTML mail (activation buttons etc.) renders in a sandboxed iframe: scripts
+  // blocked, links open in a new tab. Plain-text mail gets clickable URLs.
+  const bodyHtml = r.html
+    ? `<iframe class="mail-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc="${escapeAttr('<base target="_blank">' + r.html)}"></iframe>`
+    : `<pre class="body">${linkify(bodyText)}</pre>`;
   const parseWarning = r.parseError
     ? `<div class="warning">邮件解析出现问题：${escapeHtml(r.parseError)}。以下为尽力恢复的内容。</div>`
     : "";
@@ -676,7 +681,7 @@ function renderDetail(r, showLogout = false) {
     </table>
     ${attachments}
     <h2>正文</h2>
-    <pre class="body">${escapeHtml(bodyText)}</pre>
+    ${bodyHtml}
     <form method="post" action="/mail/${escapeAttr(encodeURIComponent(r.id))}" class="delete-form">
       <button type="submit" class="danger">删除这封邮件</button>
     </form>
@@ -760,7 +765,8 @@ function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" }
   .meta-table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; overflow: hidden; }
   .meta-table th, .meta-table td { text-align: left; padding: 10px 14px; border-bottom: 1px solid #eef2f7; font-size: 14px; vertical-align: top; word-break: break-word; }
   .meta-table th { width: 120px; color: #64748b; font-weight: 600; background: #f8fafc; }
-  pre.body { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px; white-space: pre-wrap; word-break: break-word; font: inherit; line-height: 1.7; }
+  pre.mail-frame { width: 100%; height: 70vh; border: 1px solid #ddd; border-radius: 8px; background: #fff; }
+  .body { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px; white-space: pre-wrap; word-break: break-word; font: inherit; line-height: 1.7; }
   .muted { color: #64748b; font-size: 13px; }
   .attachments li { margin: 6px 0; word-break: break-all; }
   .delete-form { margin: 20px 0; }
@@ -1896,6 +1902,8 @@ function htmlResponse(html, status = 200, { scriptNonce = "" } = {}) {
   const directives = [
     "default-src 'none'",
     "style-src 'unsafe-inline'",
+    "img-src https: data:",
+    "frame-src 'self'",
     "form-action 'self'",
     "base-uri 'none'",
   ];
@@ -2006,6 +2014,10 @@ function htmlToText(html) {
     .replace(/&amp;/gi, "&")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+function linkify(text) {
+  return escapeHtml(text).replace(/https?:\/\/[^\s<>"']+/g, (u) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
 }
 
 function escapeHtml(value) {
