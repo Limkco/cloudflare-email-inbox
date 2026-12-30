@@ -765,7 +765,7 @@ function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" }
   .meta-table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; overflow: hidden; }
   .meta-table th, .meta-table td { text-align: left; padding: 10px 14px; border-bottom: 1px solid #eef2f7; font-size: 14px; vertical-align: top; word-break: break-word; }
   .meta-table th { width: 120px; color: #64748b; font-weight: 600; background: #f8fafc; }
-  pre.mail-frame { width: 100%; height: 70vh; border: 1px solid #ddd; border-radius: 8px; background: #fff; }
+  .mail-frame { display: block; width: 100%; height: 70vh; border: 1px solid #ddd; border-radius: 8px; background: #fff; }
   .body { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px; white-space: pre-wrap; word-break: break-word; font: inherit; line-height: 1.7; }
   .muted { color: #64748b; font-size: 13px; }
   .attachments li { margin: 6px 0; word-break: break-all; }
