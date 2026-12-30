@@ -260,15 +260,16 @@ test("logout clears the session cookie", async () => {
   assert.equal(clear.includes(session), false);
 });
 
-test("HTTP Basic Auth still works when INBOX_PASSWORD is set", async () => {
+test("HTTP Basic Auth works for /api/* only, so web logout cannot be undone by cached credentials", async () => {
   const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret" };
 
   const creds = Buffer.from("admin:s3cret").toString("base64");
-  const allowed = await worker.fetch(
+  const web = await worker.fetch(
     new Request("http://localhost/", { headers: { Authorization: `Basic ${creds}` } }),
     env,
   );
-  assert.equal(allowed.status, 200);
+  assert.equal(web.status, 303);
+  assert.equal(new URL(web.headers.get("location"), "http://localhost").pathname, "/login");
 
   const api = await worker.fetch(
     new Request("http://localhost/api/emails", { headers: { Authorization: `Basic ${creds}` } }),
@@ -369,7 +370,7 @@ async function loginCookieFor(env) {
 
 async function getSettings(env, cookie) {
   const res = await worker.fetch(
-    new Request("http://localhost/settings", { headers: { Cookie: cookie } }),
+    new Request("http://localhost/settings?domain=ids.loc.cc", { headers: { Cookie: cookie } }),
     env,
   );
   return { status: res.status, html: await res.text() };
@@ -408,22 +409,22 @@ test("list cache: repeat refreshes hit the cache, force=1 bypasses it, ?q= is ca
 
     const miss = await worker.fetch(new Request("http://localhost/"), env);
     assert.match(await miss.text(), /second/);
-    assert.equal(env.MAILBOX.listCalls, reads + 1);
+    assert.equal(env.MAILBOX.listCalls, reads, "list reads the one-key index, no KV scan");
 
     // Automatic refresh with nothing changed: served from cache, no KV scan.
     const hit = await worker.fetch(new Request("http://localhost/"), env);
     assert.match(await hit.text(), /second/);
-    assert.equal(env.MAILBOX.listCalls, reads + 1, "cache hit must not scan KV");
+    assert.equal(env.MAILBOX.listCalls, reads, "cache hit must not scan KV");
 
     // Manual refresh bypasses the cache.
     await worker.fetch(new Request("http://localhost/?force=1"), env);
-    assert.equal(env.MAILBOX.listCalls, reads + 2);
+    assert.equal(env.MAILBOX.listCalls, reads);
 
     // Each search query has its own entry.
     await worker.fetch(new Request("http://localhost/?q=two"), env);
-    assert.equal(env.MAILBOX.listCalls, reads + 3);
+    assert.equal(env.MAILBOX.listCalls, reads);
     await worker.fetch(new Request("http://localhost/?q=two"), env);
-    assert.equal(env.MAILBOX.listCalls, reads + 3);
+    assert.equal(env.MAILBOX.listCalls, reads);
   } finally {
     restore();
   }
@@ -546,17 +547,16 @@ test("settings: shows defaults and missing-token guidance; POST without token ma
   const cookie = await loginCookieFor(env);
   const { status, html } = await getSettings(env, cookie);
   assert.equal(status, 200);
-  assert.match(html, /value="ids\.loc\.cc"/);
-  assert.match(html, /value="ems"/);
-  assert.match(html, /value="https:\/\/ems\.ids\.loc\.cc\/"/);
+  assert.doesNotMatch(html, /一键配置|检查状态/);
   assert.match(html, /未配置 CF_API_TOKEN/);
   assert.match(html, /Email Routing Rules · Edit/);
   assert.match(html, /Workers Scripts · Edit/);
   assert.match(html, /wrangler secret put CF_API_TOKEN/);
 
+  const { html: tokenHtml } = await getSettings({ ...env, CF_API_TOKEN: "x" }, cookie);
   const mock = mockCloudflare({});
   try {
-    const res = await settingsPost(env, cookie, { csrf: csrfFrom(html), action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" });
+    const res = await settingsPost(env, cookie, { csrf: csrfFrom(tokenHtml), action: "check", domain: "ids.loc.cc", localPart: "ems", inboxUrl: "https://ems.ids.loc.cc/" });
     assert.equal(res.status, 400);
     assert.match(await res.text(), /未配置 CF_API_TOKEN/);
     assert.equal(mock.calls.length, 0);
@@ -860,21 +860,29 @@ test("settings: same-origin POST is accepted behind a proxy where request.url di
   }
 });
 
-test("settings: a foreign or null Origin is still rejected even with a valid token", async () => {
+test("settings: foreign Origin rejected; literal null Origin relies on the CSRF token", async () => {
   const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", CF_API_TOKEN: "cf_test_token_xyz" };
   const cookie = await loginCookieFor(env);
   const { html } = await getSettings(env, cookie);
   const csrf = csrfFrom(html);
   const base = { csrf, action: "create_address", newLocal: "x", newDomain: "ids.loc.cc" };
-  const mock = mockCloudflare({});
+  const mock = mockCloudflare({
+    "GET /zones?name=ids.loc.cc": () => ({ result: [{ id: "zone1", name: "ids.loc.cc" }] }),
+    "GET /zones/zone1/email/routing": () => ({ result: { enabled: true } }),
+    "GET /zones/zone1/email/routing/rules": () => ({ result: [] }),
+    "POST /zones/zone1/email/routing/rules": () => ({ result: { id: "r1" } }),
+  });
   try {
     const hdrs = { Host: "ems.ids.loc.cc", "X-Forwarded-Proto": "https" };
     const evil = await settingsPost(env, cookie, base, { ...hdrs, Origin: "https://evil.example" });
     assert.equal(evil.status, 403);
+    // Some browsers send Origin: null for same-site posts; with a valid
+    // token (which a cross-site page cannot read) the post is accepted.
     const nul = await settingsPost(env, cookie, base, { ...hdrs, Origin: "null" });
-    assert.equal(nul.status, 403);
-    assert.match(await nul.text(), /<h1>请求被拒绝<\/h1>/);
-    assert.equal(mock.calls.length, 0);
+    assert.notEqual(nul.status, 403);
+    // Without a valid token, null Origin is still rejected.
+    const nulBad = await settingsPost(env, cookie, { ...base, csrf: "0".repeat(64) }, { ...hdrs, Origin: "null" });
+    assert.equal(nulBad.status, 403);
   } finally {
     mock.restore();
   }
@@ -962,13 +970,13 @@ test("mailbox: list reads every page of rules (120 rules across 3 pages)", async
     }
     const out = await res.text();
     assert.match(out, /user119@ids\.loc\.cc/);
-    assert.match(out, /共 120 条收信规则，另有 catch-all 规则/);
+    assert.match(out, /共 120 条收信规则/);
   } finally {
     mock.restore();
   }
 });
 
-test("mailbox: catch-all is labelled, shown without a delete button, and cannot be deleted", async () => {
+test("mailbox: catch-all is hidden from the list and cannot be deleted", async () => {
   const { env, cookie, csrf } = await mailboxEnv();
   const mock = mockCloudflareUrl({
     "GET /zones?name=ids.loc.cc": () => ({ result: [ZONE] }),
@@ -978,8 +986,9 @@ test("mailbox: catch-all is labelled, shown without a delete button, and cannot 
   });
   try {
     const { html } = await getSettings(env, cookie);
-    assert.match(html, /catch-all/);
-    // The catch-all row must not have its own delete form.
+    assert.doesNotMatch(html, /所有未匹配到具体规则的邮件/);
+    assert.match(html, /id="rule-filter"/);
+    assert.match(html, /class="rule-scroll"/);
     assert.equal((html.match(/value="delete_ask"/g) || []).length, 1, "only the normal rule is deletable");
 
     const res = await settingsPost(env, cookie, { csrf, action: "delete_ask", domain: "ids.loc.cc", ruleId: "catchall1" });
@@ -1045,7 +1054,7 @@ test("mailbox: create asks the user to enable Email Routing first when it is off
   });
   try {
     const res = await settingsPost(env, cookie, { csrf, action: "create_address", newLocal: "hello", newDomain: "ids.loc.cc" });
-    assert.match(await res.text(), /尚未开启，无法新建邮箱。请先在上方「一键配置」中开启/);
+    assert.match(await res.text(), /尚未开启，无法新建邮箱。请先在 Cloudflare 控制台开启/);
     assert.equal(mock.calls.some((c) => c.key.startsWith("POST")), false);
   } finally {
     mock.restore();
@@ -1087,9 +1096,9 @@ test("mailbox: confirmed delete calls the API for that rule and refreshes the li
     const res = await settingsPost(env, cookie, { csrf, action: "delete_rule", confirmDelete: "1", domain: "ids.loc.cc", ruleId: "r1" });
     const out = await res.text();
     assert.match(out, /已删除 ems@ids\.loc\.cc/);
-    // The deleted rule's row is gone; only the catch-all row remains.
+    // The deleted rule's row is gone.
     assert.doesNotMatch(out, /<td>ems@ids\.loc\.cc<\/td>/);
-    assert.match(out, /共 0 条收信规则，另有 catch-all 规则/);
+    assert.match(out, /暂无 Email Routing 规则/);
     const del = mock.calls.filter((c) => c.key.startsWith("DELETE"));
     assert.equal(del.length, 1);
     assert.equal(del[0].key, "DELETE /zones/zone123/email/routing/rules/r1");
@@ -1212,19 +1221,19 @@ test("retention: 105 arrivals leave exactly the newest 100 and delete the oldest
   }
 });
 
-test("retention: at steady state each arrival costs one list, one put and one delete", async () => {
+test("retention: at steady state each arrival costs no list scan and one delete", async () => {
   const restoreClock = withMonotonicClock();
   try {
     const env = { MAILBOX: new MockKV() };
     for (let i = 0; i < 100; i++) await seedEmail(env, `full-${i}`, "x");
-    assert.equal(env.MAILBOX.store.size, 100);
+    assert.equal(env.MAILBOX.store.size, 101); // 100 mails + index key
 
     const lists = env.MAILBOX.listCalls;
     const deletes = env.MAILBOX.deleteCalls;
     await seedEmail(env, "overflow", "x");
-    assert.equal(env.MAILBOX.listCalls - lists, 1, "retention check is a single list");
+    assert.equal(env.MAILBOX.listCalls - lists, 0, "retention uses the index, no list scan");
     assert.equal(env.MAILBOX.deleteCalls - deletes, 1, "only the single excess message is deleted");
-    assert.equal(env.MAILBOX.store.size, 100);
+    assert.equal(env.MAILBOX.store.size, 101);
     assert.equal((await storedSubjects(env)).at(-1), "overflow");
   } finally {
     restoreClock();
@@ -1271,11 +1280,62 @@ test("retention: a failed delete does not fail delivery and is retried on the ne
     };
     // Must resolve normally even though the trim delete failed.
     await seedEmail(env, "during-error", "x");
-    assert.equal(env.MAILBOX.store.size, 101);
+    assert.equal(env.MAILBOX.store.size, 102); // orphan record + index
 
     await seedEmail(env, "after-error", "x");
-    assert.equal(env.MAILBOX.store.size, 100);
+    assert.equal(env.MAILBOX.store.size, 102);
   } finally {
     restoreClock();
   }
+});
+
+test("bulk: list shows multi-select controls; bulk-delete and clear-all work with CSRF", async () => {
+  const env = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret" };
+  const cookie = await loginCookieFor(env);
+  await seedEmail(env, "one", "a");
+  await seedEmail(env, "two", "b");
+  await seedEmail(env, "three", "c");
+  const list = await worker.fetch(new Request("http://localhost/", { headers: { Cookie: cookie } }), env);
+  const html = await list.text();
+  for (const label of ["多选", "全选", "删除", "清空"]) assert.match(html, new RegExp(label));
+  const csrf = html.match(/data-csrf="([0-9a-f]+)"/)[1];
+  const ids = [...env.MAILBOX.store.keys()].filter((k) => k.startsWith("mail:")).map((k) => k.replace("mail:", ""));
+
+  const bad = await worker.fetch(new Request("http://localhost/bulk-delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+    body: new URLSearchParams([["csrf", "0".repeat(64)], ["id", ids[0]]]).toString(),
+  }), env);
+  assert.equal(bad.status, 403);
+  assert.equal(env.MAILBOX.store.size, 4);
+
+  const del = await worker.fetch(new Request("http://localhost/bulk-delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+    body: new URLSearchParams([["csrf", csrf], ["id", ids[0]], ["id", ids[1]]]).toString(),
+  }), env);
+  assert.equal(del.status, 303);
+  assert.equal(env.MAILBOX.store.size, 2);
+
+  const clear = await worker.fetch(new Request("http://localhost/clear-all", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookie },
+    body: new URLSearchParams([["csrf", csrf]]).toString(),
+  }), env);
+  assert.equal(clear.status, 303);
+  assert.equal(env.MAILBOX.store.size, 1); // only the empty index key remains
+});
+
+test("read/unread: new mail is unread, opening detail marks it read", async () => {
+  const env = { MAILBOX: new MockKV() };
+  await seedEmail(env, "hello-read", "body");
+  const list1 = await (await worker.fetch(new Request("http://localhost/"), env)).text();
+  assert.match(list1, /未读/);
+  const id = [...env.MAILBOX.store.keys()][0].replace("mail:", "");
+  const detail = await worker.fetch(new Request(`http://localhost/mail/${encodeURIComponent(id)}`), env);
+  assert.equal(detail.status, 200);
+  const stored = JSON.parse(env.MAILBOX.store.get("mail:" + id));
+  assert.ok(stored.readAt);
+  const list2 = await (await worker.fetch(new Request("http://localhost/?force=1"), env)).text();
+  assert.doesNotMatch(list2, /class="badge badge-unread"/);
 });

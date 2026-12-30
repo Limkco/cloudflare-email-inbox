@@ -54,17 +54,17 @@ npx wrangler secret put INBOX_PASSWORD
 
 | 项目 | 默认值 |
 | ---- | ---- |
-| 域名 | `ids.loc.cc` |
-| 收信地址本地部分 | `ems`（收信地址即 `ems@ids.loc.cc`，本地部分可在页面修改） |
-| 收件箱访问地址 | `https://ems.ids.loc.cc/`（会绑定为本 Worker 的自定义域名） |
+| 域名 | `xx.com` |
+| 收信地址本地部分 | `ems`（收信地址即 `ems@xx.com`，本地部分可在页面修改） |
+| 收件箱访问地址 | `https://ems.xx.com/`（会绑定为本 Worker 的自定义域名） |
 
 页面上有两个按钮：
 
 - **检查状态**（只读）：查找域名 zone；查看 Email Routing 是否开启；查看收信地址是否已有路由规则、规则是否发送到本 Worker；查看收件箱域名是否已绑定到本 Worker。每一项都会显示结果，失败时显示 Cloudflare 返回的错误信息。
 - **一键配置**：按顺序执行：
   1. 开启该域名的 Email Routing（会添加并锁定 MX、SPF 记录）；
-  2. 创建 Custom address 规则：收信地址 `ems@ids.loc.cc` → Send to a Worker → 本 Worker；
-  3. 把 `ems.ids.loc.cc` 绑定为本 Worker 的自定义域名。
+  2. 创建 Custom address 规则：收信地址 `ems@xx.com` → Send to a Worker → 本 Worker；
+  3. 把 `ems.xx.com` 绑定为本 Worker 的自定义域名。
 
   任一步失败就停止，并显示 Cloudflare 的错误信息。已经存在的规则如果指向其他目标，**不会被覆盖**，页面会提示你去控制台处理。
 
@@ -85,7 +85,7 @@ npx wrangler secret put INBOX_PASSWORD
    | Zone | Email Routing Rules · Edit | 创建、删除收信路由规则 |
    | Account | Workers Scripts · Edit | 绑定 Worker 自定义域名 |
 
-3. **Zone Resources** 选择该域名（如 `ids.loc.cc` 所在的 zone）；**Account Resources** 选择你的账户。
+3. **Zone Resources** 选择该域名（如 `xx.com` 所在的 zone）；**Account Resources** 选择你的账户。
 4. 创建后复制 token（只显示一次）。
 
 #### 2.5.2 设置 secret 与变量
@@ -95,6 +95,7 @@ npx wrangler secret put CF_API_TOKEN      # 粘贴上一步的 token
 ```
 
 `CF_ACCOUNT_ID` 和 `CF_ZONE_ID` 是非机密变量，已在 `wrangler.jsonc` 的 `vars` 中声明且默认留空：
+- `MAIL_DOMAIN`（可选）：设置页默认域名；不填则按访问域名自动推导（如 ems.xx.com → xx.com），设置页里也可手动改成任意域名。
 
 - `CF_ZONE_ID`：留空时按域名自动查找。若填写，必须是该域名的 zone ID，否则设置页会拒绝。
 - `CF_ACCOUNT_ID`：留空时从 zone 信息中读取。
@@ -103,7 +104,7 @@ npx wrangler secret put CF_API_TOKEN      # 粘贴上一步的 token
 
 **安全说明**：token 只从 Worker 的 secret 读取，设置页和日志中都不会显示。Worker 名称在代码中固定为 `cloudflare-email-inbox`，必须与 `wrangler.jsonc` 中的 `name` 一致。
 
-**限制**：设置页只支持 zone 本身（如 `ids.loc.cc` 必须是 Cloudflare 中的一个 zone）。路由规则只检查第一页的结果；如果账户规则很多，请到控制台确认。
+**限制**：设置页只支持 zone 本身（如 `xx.com` 必须是 Cloudflare 中的一个 zone）。路由规则只检查第一页的结果；如果账户规则很多，请到控制台确认。
 
 ### 3. 部署 Worker
 
@@ -165,13 +166,13 @@ Hello from local test.'
 
 ### 邮箱地址管理
 
-设置页下半部分列出并管理该域名（默认 `ids.loc.cc`，可在页面输入其他域名）的收信地址：
+设置页下半部分列出并管理该域名（默认 `xx.com`，可在页面输入其他域名）的收信地址：
 
 - **列表**：打开设置页或点击「刷新列表」时，调用 `GET /zones/{zone_id}/email/routing/rules` 分页（每页 50 条）读取全部规则，直到 `result_info.total_count` 读完为止，不只读第一页。每条显示收信地址、规则名、启用/停用状态与动作（发送到 Worker、转发到邮箱、丢弃等）。catch-all 规则单独用「catch-all」标签标出，读取接口为 `GET /zones/{zone_id}/email/routing/rules/catch_all`。
 - **新建**：填写本地部分（默认 `ems`）和域名，创建一条 Custom address 规则（`matchers: literal to=<地址>`，`actions: worker=cloudflare-email-inbox`）。
   - 地址已存在时直接提示，**不覆盖**已有规则；
   - Email Routing 未开启时提示先使用「一键配置」开启（需勾选 MX 修改确认）。
-- **删除**：每条普通规则都有「删除」按钮，点击后进入确认页，写明将删除的地址（如 `ems@ids.loc.cc`），再次点击「确认删除」才会调用 `DELETE /zones/{zone_id}/email/routing/rules/{rule_id}`。
+- **删除**：每条普通规则都有「删除」按钮，点击后进入确认页，写明将删除的地址（如 `ems@xx.com`），再次点击「确认删除」才会调用 `DELETE /zones/{zone_id}/email/routing/rules/{rule_id}`。
   - 删除前会重新读取规则，只允许删除本域名（地址以 `@域名` 结尾）下的规则；
   - 删除失败时原样显示 Cloudflare 返回的错误码与信息；
   - **catch-all 规则不提供删除按钮**，直接提交其 ID 也会被拒绝。社区反馈显示规则接口删除 catch-all 会返回错误（code 2020），因此这里不提供删除，如需更改请在 Cloudflare 控制台处理。

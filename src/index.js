@@ -25,6 +25,7 @@ import PostalMime from "postal-mime";
  */
 
 const KEY_PREFIX = "mail:";
+const INDEX_KEY = "index:emails"; // one-key summary index: list reads cost 1 KV get
 const LIST_LIMIT = 100;
 const SCAN_LIMIT = 1000; // KV list scan cap for this starter project
 const MAX_EMAILS = 100;  // retention cap: only the newest MAX_EMAILS messages are kept
@@ -74,6 +75,7 @@ export default {
       })),
       rawSize: message.rawSize ?? raw.byteLength,
       parseError,
+      readAt: null,
     };
 
     try {
@@ -86,12 +88,17 @@ export default {
     // Retention and cache invalidation run after the message is safely stored.
     // A failure here is logged, not thrown, so it can't cause a bounce.
     try {
-      const removed = await enforceRetention(env);
-      if (removed > 0) {
-        console.log(JSON.stringify({ event: "retention_trimmed", removed, keep: MAX_EMAILS }));
+      const items = await readIndex(env);
+      const next = [toSummary(record), ...items.filter((i) => i.id !== record.id)];
+      const excess = next.splice(MAX_EMAILS);
+      await writeIndex(env, next);
+      if (excess.length) {
+        await Promise.allSettled(excess.map((i) => env.MAILBOX.delete(KEY_PREFIX + i.id)));
+        console.log(JSON.stringify({ event: "retention_trimmed", removed: excess.length, keep: MAX_EMAILS }));
       }
     } catch (err) {
-      console.error("Retention check failed (retried on next email):", err);
+      console.error("Index update failed (rebuilt on next list):", err);
+      try { await env.MAILBOX.delete(INDEX_KEY); } catch {}
     }
     await invalidateListCache();
 
@@ -155,7 +162,9 @@ export default {
         return htmlResponse(renderNotFound("方法不允许。"), 405);
       }
 
-      if (!(await isAuthorized(request, env))) {
+      // Basic Auth only for /api/*: browsers cache Basic credentials and keep
+      // resending them, which would make web logout impossible.
+      if (!(await isAuthorized(request, env, url.pathname.startsWith("/api/")))) {
         if (url.pathname.startsWith("/api/")) return unauthorized();
         return redirectToLogin(url);
       }
@@ -197,20 +206,37 @@ export default {
       if (apiMatch && request.method === "DELETE") {
         const id = safeDecode(apiMatch[1]);
         await env.MAILBOX.delete(KEY_PREFIX + id);
+        await removeFromIndex(env, [id]);
         await invalidateListCache();
         return json({ ok: true, deleted: id });
+      }
+
+      if (request.method === "POST" && (url.pathname === "/bulk-delete" || url.pathname === "/clear-all")) {
+        return await handleBulkDelete(request, env, url);
       }
 
       const mailMatch = url.pathname.match(/^\/mail\/(.+)$/);
       if (mailMatch && request.method === "GET") {
         const record = await getRecord(env, safeDecode(mailMatch[1]));
         if (!record) return htmlResponse(renderNotFound(), 404);
+        if (!record.readAt) {
+          record.readAt = new Date().toISOString();
+          try {
+            await env.MAILBOX.put(KEY_PREFIX + record.id, JSON.stringify(record));
+            const items = await readIndex(env);
+            await writeIndex(env, items.map((i) => (i.id === record.id ? { ...i, read: true } : i)));
+            await invalidateListCache();
+          } catch (err) {
+            console.error("Failed to mark email as read:", err);
+          }
+        }
         return htmlResponse(renderDetail(record, showLogout));
       }
       if (mailMatch && request.method === "POST") {
         // Form-friendly delete from the UI.
         const id = safeDecode(mailMatch[1]);
         await env.MAILBOX.delete(KEY_PREFIX + id);
+        await removeFromIndex(env, [id]);
         await invalidateListCache();
         return Response.redirect(new URL("/", url.origin), 303);
       }
@@ -241,6 +267,35 @@ async function listKeys(env) {
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor && keys.length < SCAN_LIMIT);
   return keys;
+}
+
+
+// Summary index stored in a single KV key. Listing/searching reads only this
+// key (1 get) instead of listing keys + reading every record, which burned
+// the free-tier KV quota. Rebuilt once from records if missing (migration).
+async function readIndex(env) {
+  try {
+    const items = await env.MAILBOX.get(INDEX_KEY, "json");
+    if (Array.isArray(items)) return items;
+  } catch {}
+  const keys = await listKeys(env);
+  if (keys.length > MAX_EMAILS) {
+    await Promise.allSettled(keys.slice(0, keys.length - MAX_EMAILS).map((k) => env.MAILBOX.delete(k)));
+  }
+  const records = await listRecords(env, "");
+  const items = records.map(toSummary);
+  try { await env.MAILBOX.put(INDEX_KEY, JSON.stringify(items)); } catch {}
+  return items;
+}
+
+async function writeIndex(env, items) {
+  await env.MAILBOX.put(INDEX_KEY, JSON.stringify(items.slice(0, MAX_EMAILS)));
+}
+
+async function removeFromIndex(env, ids) {
+  const drop = new Set(ids);
+  const items = await readIndex(env);
+  await writeIndex(env, items.filter((i) => !drop.has(i.id)));
 }
 
 async function listRecords(env, rawQ) {
@@ -339,11 +394,13 @@ async function getList(env, url) {
     }
   }
 
-  const records = await listRecords(env, q);
-  const payload = {
-    fetchedAt: new Date().toISOString(),
-    items: records.map(toSummary),
-  };
+  const all = await readIndex(env);
+  const ql = q.toLowerCase();
+  const items = (ql
+    ? all.filter((i) => [i.subject, i.from, i.to, i.preview].join("\n").toLowerCase().includes(ql))
+    : all
+  ).slice(0, LIST_LIMIT);
+  const payload = { fetchedAt: new Date().toISOString(), items };
 
   if (cache && key) {
     try {
@@ -394,24 +451,56 @@ function toSummary(r) {
     preview: (r.text || "").replace(/\s+/g, " ").trim().slice(0, 240),
     attachments: r.attachments?.length || 0,
     rawSize: r.rawSize ?? null,
+    read: Boolean(r.readAt),
   };
 }
 
 /* ----------------------------------- views ---------------------------------- */
 
+
+async function handleBulkDelete(request, env, url) {
+  if (!isSameOriginPost(request, url)) {
+    return htmlResponse(renderErrorPage("请求被拒绝", "请求来源与当前站点不一致，已拒绝（CSRF 防护）。"), 403);
+  }
+  let form;
+  try { form = await request.formData(); } catch {
+    return htmlResponse(renderErrorPage("请求无效", "表单解析失败。"), 400);
+  }
+  if (env.INBOX_PASSWORD) {
+    const expected = await csrfToken(env);
+    if (!safeEqual(String(form.get("csrf") ?? ""), expected)) {
+      return htmlResponse(renderErrorPage("请求被拒绝", "表单已失效或缺少 CSRF 令牌，请刷新后重试。"), 403);
+    }
+  }
+  if (url.pathname === "/clear-all") {
+    const items = await readIndex(env);
+    await Promise.allSettled(items.map((i) => env.MAILBOX.delete(KEY_PREFIX + i.id)));
+    await writeIndex(env, []);
+  } else {
+    const ids = form.getAll("id").map(String).filter((id) => id && !id.includes("/"));
+    await Promise.allSettled(ids.map((id) => env.MAILBOX.delete(KEY_PREFIX + id)));
+    await removeFromIndex(env, ids);
+  }
+  await invalidateListCache();
+  return Response.redirect(new URL("/", url.origin), 303);
+}
+
 async function renderList(env, url, showLogout = false, nonce = "") {
   const q = (url.searchParams.get("q") || "").trim();
   const { fetchedAt, items: records } = await getList(env, url);
+  const csrf = await csrfToken(env);
 
   const items = records
     .map((r) => {
       const href = "/mail/" + encodeURIComponent(r.id);
       const att =
         r.attachments > 0 ? `<span class="badge">附件 ${r.attachments}</span>` : "";
-      return `<article class="card">
+      const unread = !r.read;
+      return `<article class="card${unread ? " unread" : " read"}">
+        <label class="pick"><input type="checkbox" class="pick-box" value="${escapeAttr(r.id)}" /> 选择</label>
         <div class="card-head">
-          <a class="subject" href="${escapeAttr(href)}">${escapeHtml(r.subject || "(无主题)")}</a>
-          ${att}
+          <a class="subject" href="${escapeAttr(href)}">${unread ? `<span class="unread-dot" title="未读"></span>` : ""}${escapeHtml(r.subject || "(无主题)")}</a>
+          ${unread ? `<span class="badge badge-unread">未读</span>` : ""}${att}
         </div>
         <div class="meta">
           <span>发件人：${escapeHtml(r.from || "-")}</span>
@@ -439,7 +528,15 @@ async function renderList(env, url, showLogout = false, nonce = "") {
   const fetchedMs = Date.parse(fetchedAt) || Date.now();
 
   return page("收件箱", `
-    <h1>收件箱 <span class="count">${records.length}</span></h1>
+    <div class="list-head">
+      <h1>收件箱 <span class="count">${records.length}</span>${records.some((r) => !r.read) ? ` <span class="count count-unread">${records.filter((r) => !r.read).length} 未读</span>` : ""}</h1>
+      <div class="bulk-bar" data-csrf="${escapeAttr(csrf)}">
+        <button type="button" id="bulk-toggle">多选</button>
+        <button type="button" id="bulk-all" disabled>全选</button>
+        <button type="button" id="bulk-delete" class="danger" disabled>删除</button>
+        <button type="button" id="bulk-clear" class="danger">清空</button>
+      </div>
+    </div>
     <div class="refresh-bar" id="refresh-bar" data-fetched-at="${fetchedMs}">
       <span class="muted">上次刷新：<time datetime="${escapeAttr(fetchedAt)}" data-local>${escapeHtml(formatDate(fetchedAt))}</time></span>
       <span class="muted">每 15 秒自动刷新</span>
@@ -466,6 +563,7 @@ const LIST_SCRIPT = `
   // Pause while the tab is in the background, or while the search box has
   // focus or holds text that has not been submitted yet.
   function shouldPause() {
+    if (document.body.classList.contains("multi")) return true;
     if (document.hidden) return true;
     if (search && document.activeElement === search) return true;
     if (search && search.value !== committed) return true;
@@ -483,6 +581,59 @@ const LIST_SCRIPT = `
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden && Date.now() - fetchedAt >= INTERVAL_MS) refresh();
   });
+
+  var multi = false;
+  var toggle = document.getElementById("bulk-toggle");
+  var allBtn = document.getElementById("bulk-all");
+  var delBtn = document.getElementById("bulk-delete");
+  var clearBtn = document.getElementById("bulk-clear");
+  var barEl = document.querySelector(".bulk-bar");
+  function boxes() { return Array.prototype.slice.call(document.querySelectorAll(".pick-box")); }
+  function syncBulk() {
+    document.body.classList.toggle("multi", multi);
+    var checked = boxes().filter(function (b) { return b.checked; }).length;
+    if (allBtn) allBtn.disabled = !multi;
+    if (delBtn) { delBtn.disabled = !multi || checked === 0; delBtn.textContent = checked ? "删除(" + checked + ")" : "删除"; }
+    if (toggle) toggle.textContent = multi ? "取消多选" : "多选";
+  }
+  function submitBulk(path, ids) {
+    var form = document.createElement("form");
+    form.method = "post"; form.action = path;
+    var csrf = document.createElement("input");
+    csrf.type = "hidden"; csrf.name = "csrf";
+    csrf.value = barEl ? barEl.getAttribute("data-csrf") || "" : "";
+    form.appendChild(csrf);
+    ids.forEach(function (id) {
+      var input = document.createElement("input");
+      input.type = "hidden"; input.name = "id"; input.value = id;
+      form.appendChild(input);
+    });
+    document.body.appendChild(form);
+    form.submit();
+  }
+  if (toggle) toggle.addEventListener("click", function () {
+    multi = !multi;
+    if (!multi) boxes().forEach(function (b) { b.checked = false; });
+    syncBulk();
+  });
+  if (allBtn) allBtn.addEventListener("click", function () {
+    var bs = boxes();
+    var target = bs.some(function (b) { return !b.checked; });
+    bs.forEach(function (b) { b.checked = target; });
+    syncBulk();
+  });
+  boxes().forEach(function (b) { b.addEventListener("change", syncBulk); });
+  if (delBtn) delBtn.addEventListener("click", function () {
+    var ids = boxes().filter(function (b) { return b.checked; }).map(function (b) { return b.value; });
+    if (!ids.length) return;
+    if (!confirm("确定删除选中的 " + ids.length + " 封邮件？")) return;
+    submitBulk("/bulk-delete", ids);
+  });
+  if (clearBtn) clearBtn.addEventListener("click", function () {
+    if (!confirm("确定清空收件箱全部邮件？此操作不可恢复。")) return;
+    submitBulk("/clear-all", []);
+  });
+  syncBulk();
 
   document.querySelectorAll("time[data-local]").forEach(function (el) {
     var d = new Date(el.getAttribute("datetime"));
@@ -507,6 +658,11 @@ function renderDetail(r, showLogout = false) {
     .join("");
 
   const bodyText = r.text || (r.html ? htmlToText(r.html) : "") || "(这封邮件没有可显示的文本正文)";
+  // HTML mail (activation buttons etc.) renders in a sandboxed iframe: scripts
+  // blocked, links open in a new tab. Plain-text mail gets clickable URLs.
+  const bodyHtml = r.html
+    ? `<iframe class="mail-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc="${escapeAttr('<base target="_blank">' + r.html)}"></iframe>`
+    : `<pre class="body">${linkify(bodyText)}</pre>`;
   const parseWarning = r.parseError
     ? `<div class="warning">邮件解析出现问题：${escapeHtml(r.parseError)}。以下为尽力恢复的内容。</div>`
     : "";
@@ -525,7 +681,7 @@ function renderDetail(r, showLogout = false) {
     </table>
     ${attachments}
     <h2>正文</h2>
-    <pre class="body">${escapeHtml(bodyText)}</pre>
+    ${bodyHtml}
     <form method="post" action="/mail/${escapeAttr(encodeURIComponent(r.id))}" class="delete-form">
       <button type="submit" class="danger">删除这封邮件</button>
     </form>
@@ -547,7 +703,10 @@ function renderErrorPage(title, message) {
 // make the browser send one of these as Origin.
 function isSameOriginPost(request, url) {
   const origin = request.headers.get("origin");
-  if (origin === null) return true; // no Origin: not a cross-site browser form post
+  // No Origin, or the literal "null" some browsers/privacy modes send for a
+  // same-site post: not proof of a cross-site post. The CSRF token check
+  // below is the real guard; only an explicit foreign Origin is rejected.
+  if (origin === null || origin === "null") return true;
   const allowed = new Set([url.origin]);
   const host = request.headers.get("x-forwarded-host") || request.headers.get("host");
   if (host) {
@@ -559,7 +718,7 @@ function isSameOriginPost(request, url) {
 
 function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" } = {}) {
   const topbar = logout
-    ? `<div class="topbar"><a class="topbar-link" href="/settings">设置</a><form method="post" action="/logout" class="inline-form"><button type="submit" class="logout">退出登录</button></form></div>`
+    ? `<div class="topbar"><a class="topbar-link" href="/">返回收件箱</a><a class="topbar-link" href="/settings">设置</a><form method="post" action="/logout" class="inline-form"><button type="submit" class="logout">退出登录</button></form></div>`
     : "";
   const scriptTag = script
     ? `<script nonce="${escapeAttr(scriptNonce)}">${script}</script>`
@@ -590,6 +749,13 @@ function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" }
   .subject:hover { color: #2563eb; }
   .badge { font-size: 12px; background: #fef3c7; color: #92400e; border-radius: 999px; padding: 2px 8px; white-space: nowrap; }
   .meta { display: flex; justify-content: space-between; gap: 12px; color: #64748b; font-size: 13px; margin: 8px 0; flex-wrap: wrap; }
+  .card.unread { border-left: 4px solid #2563eb; background: #eff6ff; }
+  .card.unread .subject { font-weight: 700; color: #111827; }
+  .card.read .subject { font-weight: 400; color: #64748b; }
+  .card.read .preview { color: #94a3b8; }
+  .unread-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #2563eb; margin-right: 8px; vertical-align: middle; }
+  .badge-unread { background: #2563eb; color: #fff; }
+  .count-unread { background: #2563eb; color: #fff; }
   .preview { color: #475569; margin: 6px 0 12px; line-height: 1.6; word-break: break-word; }
   .actions { display: flex; justify-content: space-between; align-items: center; }
   .inline-form { margin: 0; }
@@ -599,7 +765,8 @@ function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" }
   .meta-table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; overflow: hidden; }
   .meta-table th, .meta-table td { text-align: left; padding: 10px 14px; border-bottom: 1px solid #eef2f7; font-size: 14px; vertical-align: top; word-break: break-word; }
   .meta-table th { width: 120px; color: #64748b; font-weight: 600; background: #f8fafc; }
-  pre.body { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px; white-space: pre-wrap; word-break: break-word; font: inherit; line-height: 1.7; }
+  pre.mail-frame { width: 100%; height: 70vh; border: 1px solid #ddd; border-radius: 8px; background: #fff; }
+  .body { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px; white-space: pre-wrap; word-break: break-word; font: inherit; line-height: 1.7; }
   .muted { color: #64748b; font-size: 13px; }
   .attachments li { margin: 6px 0; word-break: break-all; }
   .delete-form { margin: 20px 0; }
@@ -617,6 +784,11 @@ function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" }
   .login-form button { width: 100%; }
   .login-box .warning { margin-top: 16px; }
   .topbar-link { display: inline-block; padding: 8px 14px; color: #475569; text-decoration: none; font-size: 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; }
+  .list-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .bulk-bar { display: flex; gap: 8px; flex-wrap: wrap; }
+  .bulk-bar button:disabled { opacity: .45; cursor: default; }
+  .pick { display: none; font-size: 13px; color: #475569; margin-bottom: 8px; cursor: pointer; }
+  body.multi .pick { display: block; }
   .refresh-bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 0 0 16px; font-size: 13px; }
   a.btn { display: inline-block; padding: 8px 16px; border-radius: 8px; background: #2563eb; color: #fff; text-decoration: none; font-size: 14px; }
   .settings-form { display: flex; flex-direction: column; gap: 10px; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 20px; }
@@ -634,6 +806,9 @@ function page(title, bodyHtml, { logout = false, script = "", scriptNonce = "" }
   .warning p { margin: 8px 0 0; }
   .warning code, .muted code, .alert-danger code { background: rgba(0,0,0,0.05); padding: 1px 6px; border-radius: 6px; }
   .mail-table th, .mail-table td { vertical-align: middle; }
+  .rule-scroll { max-height: 420px; overflow-y: auto; border: 1px solid #e5e7eb; border-radius: 12px; background: #fff; }
+  .rule-scroll .mail-table { border: 0; border-radius: 0; }
+  .rule-scroll .mail-table tr:first-child td { position: sticky; top: 0; background: #f8fafc; z-index: 1; }
   .mail-table tr:first-child td { background: #f8fafc; }
   .inline-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
   .inline-row input { padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; min-width: 200px; }
@@ -659,9 +834,9 @@ ${scriptTag}
 const SESSION_COOKIE = "inbox_session";
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 
-async function isAuthorized(request, env) {
+async function isAuthorized(request, env, allowBasic = false) {
   if (!env.INBOX_PASSWORD) return true;
-  if (basicAuthMatches(request, env.INBOX_PASSWORD)) return true;
+  if (allowBasic && basicAuthMatches(request, env.INBOX_PASSWORD)) return true;
   return await sessionCookieValid(request, env.INBOX_PASSWORD);
 }
 
@@ -756,7 +931,8 @@ function clearSession(url, env) {
 }
 
 function buildSessionCookie(value, maxAge, secure) {
-  return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? "; Secure" : ""}`;
+  const expires = maxAge === 0 ? "; Expires=Thu, 01 Jan 1970 00:00:00 GMT" : "";
+  return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${expires}${secure ? "; Secure" : ""}`;
 }
 
 function redirectToLogin(url) {
@@ -820,9 +996,9 @@ const CF_API = "https://api.cloudflare.com/client/v4";
 // custom domain point at.
 const WORKER_NAME = "cloudflare-email-inbox";
 const DEFAULT_SETTINGS = {
-  domain: "ids.loc.cc",
+  domain: "xx.com",
   localPart: "ems",
-  inboxUrl: "https://ems.ids.loc.cc/",
+  inboxUrl: "https://ems.xx.com/",
 };
 const CSRF_MESSAGE = "settings-csrf-v1";
 const RULES_PER_PAGE = 50; // maximum allowed by the routing rules list endpoint
@@ -949,7 +1125,7 @@ function parseSettingsForm(form) {
   const inboxUrl = String(form.get("inboxUrl") ?? "").trim();
 
   if (!isValidDomain(domain)) {
-    errors.push("域名格式不正确，例如 ids.loc.cc。");
+    errors.push("域名格式不正确，例如 xx.com。");
   }
   if (!isValidLocalPart(localPart)) {
     errors.push("收信地址的本地部分只能包含字母、数字和 . _ + -，例如 ems。");
@@ -972,11 +1148,11 @@ function parseSettingsForm(form) {
     !parsed.search &&
     !parsed.hash;
   if (!urlOk) {
-    errors.push("收件箱访问地址必须是 https:// 开头、不带端口和路径的网址，例如 https://ems.ids.loc.cc/");
+    errors.push("收件箱访问地址必须是 https:// 开头、不带端口和路径的网址，例如 https://ems.xx.com/");
   } else {
     host = parsed.hostname.toLowerCase();
     if (!domain || !host.endsWith("." + domain)) {
-      errors.push(`收件箱访问地址必须是 ${domain || "该域名"} 的子域名，例如 ems.${domain || "ids.loc.cc"}。`);
+      errors.push(`收件箱访问地址必须是 ${domain || "该域名"} 的子域名，例如 ems.${domain || "xx.com"}。`);
     }
   }
 
@@ -1109,7 +1285,7 @@ async function checkStatus(env, cfg) {
       const routing = await cfApi(env, "GET", `/zones/${ctx.zoneId}/email/routing`);
       return routing.enabled
         ? pass("已开启")
-        : fail("未开启（一键配置会开启，并修改该域名的 MX 记录）");
+        : fail("未开启");
     }),
   );
 
@@ -1264,7 +1440,7 @@ async function createMailbox(env, domain, localPart) {
   const routing = await cfApi(env, "GET", `/zones/${zone.id}/email/routing`);
   if (!routing.enabled) {
     return fail(
-      `${domain} 的 Email Routing 尚未开启，无法新建邮箱。请先在上方「一键配置」中开启（会修改 MX 记录，需要确认）。`,
+      `${domain} 的 Email Routing 尚未开启，无法新建邮箱。请先在 Cloudflare 控制台开启。`,
     );
   }
 
@@ -1335,18 +1511,10 @@ function renderNotice(notice) {
 
 function renderRuleTable(listing, csrf, domain) {
   const catchAll = listing.catchAll;
-  // Some API versions also list the catch-all; show it once, in the top row.
-  const listed = listing.rules.filter((r) => !(catchAll && r.id === catchAll.id));
-
-  const catchAllRow = catchAll
-    ? `<tr data-rule="${escapeAttr(catchAll.id || "")}" class="catchall-row">
-        <td><span class="badge-warn">catch-all</span> 所有未匹配到具体规则的邮件</td>
-        <td>${escapeHtml(catchAll.name || "catch-all")}</td>
-        <td>${statusHtml(catchAll.enabled)}</td>
-        <td>${escapeHtml(describeActions(catchAll))}</td>
-        <td class="muted">不可在此删除</td>
-      </tr>`
-    : "";
+  // Catch-all is not shown in the list.
+  const listed = listing.rules.filter(
+    (r) => !(catchAll && r.id === catchAll.id) && !isCatchAllRule(r),
+  );
 
   const rows = listed
     .map((rule) => {
@@ -1375,15 +1543,22 @@ function renderRuleTable(listing, csrf, domain) {
     })
     .join("");
 
-  const count = `共 ${listed.length} 条收信规则${catchAll ? "，另有 catch-all 规则" : ""}（已读取全部分页）。`;
-  if (!catchAll && !rows) {
+  const count = `共 ${listed.length} 条收信规则（已读取全部分页）。`;
+  if (!rows) {
     return `<p class="muted">该域名下暂无 Email Routing 规则。</p>`;
   }
-  return `<p class="muted">${escapeHtml(count)}</p>
-    <table class="meta-table mail-table">
+  return `<p class="muted" id="rule-count">${escapeHtml(count)}</p>
+    <div class="inline-row">
+      <label for="rule-filter">快速筛选</label>
+      <input id="rule-filter" type="search" placeholder="输入邮箱地址关键词…" autocomplete="off" />
+    </div>
+    <div class="rule-scroll">
+    <table class="meta-table mail-table" id="rule-table">
       <tr><td><strong>收信地址</strong></td><td><strong>规则名</strong></td><td><strong>状态</strong></td><td><strong>动作</strong></td><td><strong>操作</strong></td></tr>
-      ${catchAllRow}${rows}
-    </table>`;
+      ${rows}
+    </table>
+    </div>
+    <p class="muted" id="rule-empty" hidden>没有匹配的邮箱地址。</p>`;
 }
 
 function renderDeleteConfirm(csrf, confirm) {
@@ -1441,19 +1616,27 @@ function renderMailboxSection(env, csrf, mailbox) {
       <label for="new-domain">域名</label>
       <input id="new-domain" name="newDomain" type="text" value="${escapeAttr(domain)}" required />
       <div class="actions-row"><button type="submit">新建邮箱</button></div>
-      <p class="muted">会创建一条 Custom address 规则，把该地址的邮件发送到本 Worker。地址已存在时不会覆盖。该域名的 Email Routing 未开启时无法新建，请先使用上方「一键配置」。</p>
+      <p class="muted">会创建一条 Custom address 规则，把该地址的邮件发送到本 Worker。地址已存在时不会覆盖。该域名的 Email Routing 未开启时无法新建，请先在 Cloudflare 控制台开启。</p>
     </form>`;
 }
 
 /* ---------------------------------- handlers -------------------------------- */
 
 // GET /settings. ?domain= chooses which domain's mailboxes to list.
+function domainFromHostname(hostname, env) {
+  const parts = String(hostname || "").toLowerCase().split(".").filter(Boolean);
+  if (parts.length >= 3 && !hostname.endsWith(".workers.dev")) return parts.slice(1).join(".");
+  if (parts.length === 2) return parts.join(".");
+  // Optional MAIL_DOMAIN variable sets the default for workers.dev/localhost.
+  return normalizeDomain(env?.MAIL_DOMAIN || "") || DEFAULT_SETTINGS.domain;
+}
+
 async function settingsPageForGet(env, url) {
   const raw = url.searchParams.get("domain");
-  const domain = raw === null ? DEFAULT_SETTINGS.domain : normalizeDomain(raw);
+  const domain = raw === null ? domainFromHostname(url.hostname, env) : normalizeDomain(raw);
   if (!isValidDomain(domain)) {
     return renderSettings(env, {
-      mailbox: { domain: DEFAULT_SETTINGS.domain, notice: fail("域名格式不正确，例如 ids.loc.cc。") },
+      mailbox: { domain: DEFAULT_SETTINGS.domain, notice: fail("域名格式不正确，例如 xx.com。") },
     });
   }
   return renderSettings(env, { mailbox: await mailboxFor(env, domain) });
@@ -1667,40 +1850,41 @@ async function renderSettings(
         .join("")}</ul></div>`
     : "";
 
-  const formHtml = disabled
-    ? ""
-    : `<form method="post" action="/settings" class="settings-form">
-        <input type="hidden" name="csrf" value="${escapeAttr(csrf)}" />
-        <label for="domain">域名（Cloudflare zone）</label>
-        <input id="domain" name="domain" type="text" value="${escapeAttr(values.domain)}" required />
-        <label for="localPart">收信地址的本地部分（@ 前面的部分）</label>
-        <input id="localPart" name="localPart" type="text" value="${escapeAttr(values.localPart)}" required />
-        <label for="inboxUrl">收件箱访问地址（会绑定为 Worker 自定义域名）</label>
-        <input id="inboxUrl" name="inboxUrl" type="url" value="${escapeAttr(values.inboxUrl)}" required />
-        <div class="actions-row">
-          <button type="submit" name="action" value="check">检查状态</button>
-        </div>
-        <div class="alert-danger">
-          <strong>⚠ 一键配置会修改域名的 DNS（MX 记录）</strong>
-          <p>开启 Email Routing 时，Cloudflare 会添加并锁定该域名的 MX 与 SPF 记录。如果这个域名原本在用其他邮箱服务（如 Google Workspace、企业邮箱），现有邮件的收发可能中断。</p>
-          <label class="check-row"><input type="checkbox" name="confirm" value="1" /> 我已知晓，并确认修改 ${escapeHtml(values.domain)} 的 MX 记录</label>
-          <button type="submit" name="action" value="apply" class="danger-solid">一键配置</button>
-        </div>
-      </form>`;
-
   return page(
     "域名邮箱设置",
     `<h1>域名邮箱设置</h1>
-    <p class="muted">通过 Cloudflare API 检查并配置收信域名，并管理收信地址。凭据只从 Worker 的 secret / 变量读取，页面不会显示 API Token。</p>
+    <p class="muted">通过 Cloudflare API 管理收信地址。凭据只从 Worker 的 secret / 变量读取，页面不会显示 API Token。</p>
     ${disabledHtml}
     ${tokenHtml}
     ${errorHtml}
-    ${formHtml}
     ${renderOutcome(outcome)}
     ${renderMailboxSection(env, csrf, mailbox)}`,
-    { logout: !disabled },
+    { logout: !disabled, script: SETTINGS_SCRIPT, scriptNonce: newNonce() },
   );
 }
+
+
+const SETTINGS_SCRIPT = `
+(function () {
+  var input = document.getElementById("rule-filter");
+  var table = document.getElementById("rule-table");
+  if (!input || !table) return;
+  var rows = Array.prototype.slice.call(table.querySelectorAll("tr[data-rule]"));
+  var count = document.getElementById("rule-count");
+  var empty = document.getElementById("rule-empty");
+  input.addEventListener("input", function () {
+    var q = input.value.trim().toLowerCase();
+    var shown = 0;
+    rows.forEach(function (row) {
+      var hit = !q || row.textContent.toLowerCase().indexOf(q) !== -1;
+      row.style.display = hit ? "" : "none";
+      if (hit) shown++;
+    });
+    if (count) count.textContent = q ? "筛选到 " + shown + " / " + rows.length + " 条收信规则。" : "共 " + rows.length + " 条收信规则（已读取全部分页）。";
+    if (empty) empty.hidden = shown !== 0;
+  });
+})();
+`;
 
 /* ---------------------------------- helpers --------------------------------- */
 
@@ -1718,12 +1902,15 @@ function htmlResponse(html, status = 200, { scriptNonce = "" } = {}) {
   const directives = [
     "default-src 'none'",
     "style-src 'unsafe-inline'",
+    "img-src https: data:",
+    "frame-src 'self'",
     "form-action 'self'",
     "base-uri 'none'",
   ];
   // Scripts are blocked everywhere except the list page, which carries a
   // per-response nonce. Mail content is always HTML-escaped, so it can't inject.
-  if (scriptNonce) directives.splice(1, 0, `script-src 'nonce-${scriptNonce}'`);
+  const nonce = scriptNonce || (html.match(/<script nonce="([A-Za-z0-9]+)">/) || [])[1] || "";
+  if (nonce) directives.splice(1, 0, `script-src 'nonce-${nonce}'`);
   return new Response(html, {
     status,
     headers: {
@@ -1827,6 +2014,10 @@ function htmlToText(html) {
     .replace(/&amp;/gi, "&")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+function linkify(text) {
+  return escapeHtml(text).replace(/https?:\/\/[^\s<>"']+/g, (u) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
 }
 
 function escapeHtml(value) {
