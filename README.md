@@ -184,12 +184,6 @@ Hello from local test.'
 
 提取结果保存在邮件记录和摘要索引中。列表卡片和详情页会醒目显示验证码，并提供「复制验证码」按钮。旧邮件没有这个字段，页面会直接跳过，不影响显示。识别结果有误时，以原邮件为准。
 
-### 按收信地址筛选
-
-列表顶部的筛选条显示「全部」和索引中出现过的收信地址，括号内为邮件数。点击某个地址只显示发给它的邮件。筛选可以和搜索同时使用，筛选状态保存在 URL 的 `addr` 参数中，自动刷新和手动刷新都会保留。
-
-地址列表只读取摘要索引，不会扫描 KV。`/api/emails?addr=<地址>` 也支持同样的筛选。
-
 ### 登录页 Turnstile 人机验证（可选）
 
 默认关闭。只有同时配置 `TURNSTILE_SITE_KEY`（变量）和 `TURNSTILE_SECRET_KEY`（secret）时，登录页才会显示 Turnstile 组件，并在服务端校验 token。校验失败、token 缺失或校验请求出错，都会拒绝登录，且不会检查密码。两者缺一个时，登录页与之前完全一致。
@@ -220,7 +214,7 @@ Hello from local test.'
 | GET | `/` | 收件箱网页（支持 `?q=关键词` 搜索） |
 | GET | `/mail/<id>` | 查看邮件全文 |
 | POST | `/mail/<id>` | 删除邮件（页面表单用） |
-| GET | `/api/emails` | JSON 列表（字段：id、from、to、subject、preview、code（验证码，可能为 null）…；支持 `?q=` 搜索和 `?addr=` 按收信地址筛选；`fetchedAt` 为缓存生成时间） |
+| GET | `/api/emails` | JSON 列表（字段：id、from、to、subject、preview、code（验证码，可能为 null）…；支持 `?q=` 搜索；`fetchedAt` 为缓存生成时间） |
 | GET | `/api/emails/<id>` | JSON 全文（含 text / html / headers / attachments 信息） |
 | DELETE | `/api/emails/<id>` | 删除邮件 |
 | GET | `/settings` | 域名邮箱设置页（需登录；未设置 `INBOX_PASSWORD` 时禁用） |

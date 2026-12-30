@@ -1175,21 +1175,7 @@ test("mailbox: a forged POST without CSRF cannot create or delete", async () => 
 });
 
 
-/* -------------------- verification codes, address filter, Turnstile ------------------- */
-
-// Like seedEmail, but with a chosen recipient address.
-async function seedEmailTo(env, subject, body, to) {
-  const raw = [
-    "From: Alice <alice@example.com>",
-    `To: ${to}`,
-    `Subject: ${subject}`,
-    `Message-ID: <${subject}@example.com>`,
-    "Content-Type: text/plain; charset=utf-8",
-    "",
-    body,
-  ].join("\r\n");
-  await worker.email(fakeMessage(raw, { subject, to }), env, { waitUntil() {} });
-}
+/* ---------------------------- verification codes, Turnstile ---------------------------- */
 
 test("verification code: keyword proximity finds the code and rejects years, phones and plain numbers", () => {
   const cases = [
@@ -1237,7 +1223,7 @@ test("verification code: stored with the mail, shown on the card and on the deta
   }
 });
 
-test("verification code: older index entries without code or rcpt render without errors", async () => {
+test("verification code: older index entries without a code render without errors", async () => {
   const restore = installCacheMock();
   try {
     const env = { MAILBOX: new MockKV() };
@@ -1258,66 +1244,6 @@ test("verification code: older index entries without code or rcpt render without
     const html = await res.text();
     assert.match(html, /legacy mail/);
     assert.doesNotMatch(html, /class="copy-code"/);
-    // Addresses come from the To text of the old summary.
-    assert.match(html, /other@ids\.loc\.cc <span class="chip-count">1<\/span>/);
-
-    const filtered = await worker.fetch(new Request("http://localhost/?addr=other%40ids.loc.cc"), env);
-    assert.match(await filtered.text(), /legacy mail/);
-  } finally {
-    restore();
-  }
-});
-
-test("address filter: chips come from the index, filter applies, combines with search, survives refresh, reads only the index key", async () => {
-  const restore = installCacheMock();
-  try {
-    const env = { MAILBOX: new MockKV() };
-    await seedEmailTo(env, "to-ems-1", "body alpha", "ems@ids.loc.cc");
-    await seedEmailTo(env, "to-hello-1", "body beta", "hello@ids.loc.cc");
-    await seedEmailTo(env, "to-ems-2", "body alpha two", "ems@ids.loc.cc");
-
-    const all = await (await worker.fetch(new Request("http://localhost/"), env)).text();
-    assert.match(all, /class="addr-filter"/);
-    assert.match(all, /全部 <span class="chip-count">3<\/span>/);
-    assert.match(all, /ems@ids\.loc\.cc <span class="chip-count">2<\/span>/);
-    assert.match(all, /hello@ids\.loc\.cc <span class="chip-count">1<\/span>/);
-
-    env.MAILBOX.listCalls = 0;
-    const only = await (await worker.fetch(new Request("http://localhost/?addr=hello%40ids.loc.cc&force=1"), env)).text();
-    assert.equal(env.MAILBOX.listCalls, 0, "the list must read the index key, not scan KV");
-    assert.match(only, /to-hello-1/);
-    assert.doesNotMatch(only, /to-ems-1/);
-    assert.match(only, /class="chip on" href="\/\?addr=hello%40ids\.loc\.cc"/);
-    // Refresh link, search box and clear-search keep the filter.
-    assert.match(only, /href="\/\?addr=hello%40ids\.loc\.cc&amp;force=1"/);
-    assert.match(only, /<input type="hidden" name="addr" value="hello@ids\.loc\.cc" \/>/);
-
-    const combo = await (await worker.fetch(new Request("http://localhost/?addr=ems%40ids.loc.cc&q=alpha&force=1"), env)).text();
-    assert.match(combo, /to-ems-1/);
-    assert.match(combo, /to-ems-2/);
-    assert.doesNotMatch(combo, /to-hello-1/);
-
-    const none = await (await worker.fetch(new Request("http://localhost/?addr=ems%40ids.loc.cc&q=beta&force=1"), env)).text();
-    assert.doesNotMatch(none, /to-hello-1/);
-    assert.match(none, /没有符合条件的邮件/);
-  } finally {
-    restore();
-  }
-});
-
-test("address filter: cached lists are keyed per address, so switching filters never shows another address's list", async () => {
-  const restore = installCacheMock();
-  try {
-    const env = { MAILBOX: new MockKV() };
-    await seedEmailTo(env, "to-ems-1", "a", "ems@ids.loc.cc");
-    await seedEmailTo(env, "to-hello-1", "b", "hello@ids.loc.cc");
-
-    const ems = await (await worker.fetch(new Request("http://localhost/?addr=ems%40ids.loc.cc"), env)).text();
-    assert.match(ems, /to-ems-1/);
-    assert.doesNotMatch(ems, /to-hello-1/);
-    const hello = await (await worker.fetch(new Request("http://localhost/?addr=hello%40ids.loc.cc"), env)).text();
-    assert.match(hello, /to-hello-1/);
-    assert.doesNotMatch(hello, /to-ems-1/);
   } finally {
     restore();
   }
