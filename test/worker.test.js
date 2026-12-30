@@ -1,12 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker from "../src/index.js";
+import worker, { extractVerificationCode } from "../src/index.js";
 
 // Safety net: any Cloudflare API call that is not routed through mockCloudflare
 // fails loudly instead of reaching the network.
 const realFetch = globalThis.fetch;
 globalThis.fetch = (input, init) => {
-  if (String(input).includes("api.cloudflare.com")) {
+  if (String(input).includes("api.cloudflare.com") || String(input).includes("challenges.cloudflare.com")) {
     return Promise.reject(new Error(`unmocked Cloudflare call in tests: ${String(input)}`));
   }
   return realFetch(input, init);
@@ -1171,6 +1171,285 @@ test("mailbox: a forged POST without CSRF cannot create or delete", async () => 
     assert.equal(mock.calls.length, 0);
   } finally {
     mock.restore();
+  }
+});
+
+
+/* -------------------- verification codes, address filter, Turnstile ------------------- */
+
+// Like seedEmail, but with a chosen recipient address.
+async function seedEmailTo(env, subject, body, to) {
+  const raw = [
+    "From: Alice <alice@example.com>",
+    `To: ${to}`,
+    `Subject: ${subject}`,
+    `Message-ID: <${subject}@example.com>`,
+    "Content-Type: text/plain; charset=utf-8",
+    "",
+    body,
+  ].join("\r\n");
+  await worker.email(fakeMessage(raw, { subject, to }), env, { waitUntil() {} });
+}
+
+test("verification code: keyword proximity finds the code and rejects years, phones and plain numbers", () => {
+  const cases = [
+    [["Your verification code is 123456.", ""], "123456"],
+    [["【某站】验证码 052913 请勿泄露", ""], "052913"],
+    [["", "您的验证码为 8371，5 分钟内有效"], "8371"],
+    [["客服 1380013800", "验证码：778899"], "778899"],
+    [["123456 是您的登录验证码", ""], "123456"],
+    [["", "订单 123456 已发货，验证码 654321"], "654321"],
+    [["验证码有效期至 2026 年 12 月 31 日", ""], null],
+    [["验证码 13800138000", ""], null],
+    [["", "订单 123456 已发货"], null],
+    [["", "验证码 2026-12-31"], null],
+    [["", "https://x.example/cb?code=ABC&id=12345"], null],
+  ];
+  for (const [[subject, text], expected] of cases) {
+    assert.equal(extractVerificationCode(subject, text), expected, `${subject} | ${text}`);
+  }
+});
+
+test("verification code: stored with the mail, shown on the card and on the detail page with a copy button", async () => {
+  const restore = installCacheMock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    await seedEmail(env, "Your code", "您的验证码为 445566，5 分钟内有效。");
+
+    const api = await (await worker.fetch(new Request("http://localhost/api/emails"), env)).json();
+    assert.equal(api.emails[0].code, "445566");
+
+    const listRes = await worker.fetch(new Request("http://localhost/"), env);
+    const listHtml = await listRes.text();
+    assert.match(listHtml, /<span class="code">445566<\/span>/);
+    assert.match(listHtml, /class="copy-code" data-code="445566"/);
+
+    const id = api.emails[0].id;
+    const detail = await worker.fetch(new Request(`http://localhost/mail/${id}`), env);
+    const nonce = detail.headers.get("content-security-policy").match(/script-src 'nonce-([0-9a-f]+)'/)?.[1];
+    assert.ok(nonce, "detail page with a code allows one nonce'd script for the copy button");
+    const detailHtml = await detail.text();
+    assert.match(detailHtml, /<div class="code code-big">445566<\/div>/);
+    assert.match(detailHtml, /class="copy-code" data-code="445566"/);
+    assert.match(detailHtml, new RegExp(`<script nonce="${nonce}">`));
+  } finally {
+    restore();
+  }
+});
+
+test("verification code: older index entries without code or rcpt render without errors", async () => {
+  const restore = installCacheMock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    const old = {
+      id: "1800000000001-old",
+      receivedAt: "2026-12-01T00:00:00.000Z",
+      from: "a@example.com",
+      to: "ems@ids.loc.cc, Other <other@ids.loc.cc>",
+      subject: "legacy mail",
+      preview: "hi",
+      attachments: 0,
+      read: true,
+    };
+    await env.MAILBOX.put("index:emails", JSON.stringify([old]));
+
+    const res = await worker.fetch(new Request("http://localhost/"), env);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /legacy mail/);
+    assert.doesNotMatch(html, /class="copy-code"/);
+    // Addresses come from the To text of the old summary.
+    assert.match(html, /other@ids\.loc\.cc <span class="chip-count">1<\/span>/);
+
+    const filtered = await worker.fetch(new Request("http://localhost/?addr=other%40ids.loc.cc"), env);
+    assert.match(await filtered.text(), /legacy mail/);
+  } finally {
+    restore();
+  }
+});
+
+test("address filter: chips come from the index, filter applies, combines with search, survives refresh, reads only the index key", async () => {
+  const restore = installCacheMock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    await seedEmailTo(env, "to-ems-1", "body alpha", "ems@ids.loc.cc");
+    await seedEmailTo(env, "to-hello-1", "body beta", "hello@ids.loc.cc");
+    await seedEmailTo(env, "to-ems-2", "body alpha two", "ems@ids.loc.cc");
+
+    const all = await (await worker.fetch(new Request("http://localhost/"), env)).text();
+    assert.match(all, /class="addr-filter"/);
+    assert.match(all, /全部 <span class="chip-count">3<\/span>/);
+    assert.match(all, /ems@ids\.loc\.cc <span class="chip-count">2<\/span>/);
+    assert.match(all, /hello@ids\.loc\.cc <span class="chip-count">1<\/span>/);
+
+    env.MAILBOX.listCalls = 0;
+    const only = await (await worker.fetch(new Request("http://localhost/?addr=hello%40ids.loc.cc&force=1"), env)).text();
+    assert.equal(env.MAILBOX.listCalls, 0, "the list must read the index key, not scan KV");
+    assert.match(only, /to-hello-1/);
+    assert.doesNotMatch(only, /to-ems-1/);
+    assert.match(only, /class="chip on" href="\/\?addr=hello%40ids\.loc\.cc"/);
+    // Refresh link, search box and clear-search keep the filter.
+    assert.match(only, /href="\/\?addr=hello%40ids\.loc\.cc&amp;force=1"/);
+    assert.match(only, /<input type="hidden" name="addr" value="hello@ids\.loc\.cc" \/>/);
+
+    const combo = await (await worker.fetch(new Request("http://localhost/?addr=ems%40ids.loc.cc&q=alpha&force=1"), env)).text();
+    assert.match(combo, /to-ems-1/);
+    assert.match(combo, /to-ems-2/);
+    assert.doesNotMatch(combo, /to-hello-1/);
+
+    const none = await (await worker.fetch(new Request("http://localhost/?addr=ems%40ids.loc.cc&q=beta&force=1"), env)).text();
+    assert.doesNotMatch(none, /to-hello-1/);
+    assert.match(none, /没有符合条件的邮件/);
+  } finally {
+    restore();
+  }
+});
+
+test("address filter: cached lists are keyed per address, so switching filters never shows another address's list", async () => {
+  const restore = installCacheMock();
+  try {
+    const env = { MAILBOX: new MockKV() };
+    await seedEmailTo(env, "to-ems-1", "a", "ems@ids.loc.cc");
+    await seedEmailTo(env, "to-hello-1", "b", "hello@ids.loc.cc");
+
+    const ems = await (await worker.fetch(new Request("http://localhost/?addr=ems%40ids.loc.cc"), env)).text();
+    assert.match(ems, /to-ems-1/);
+    assert.doesNotMatch(ems, /to-hello-1/);
+    const hello = await (await worker.fetch(new Request("http://localhost/?addr=hello%40ids.loc.cc"), env)).text();
+    assert.match(hello, /to-hello-1/);
+    assert.doesNotMatch(hello, /to-ems-1/);
+  } finally {
+    restore();
+  }
+});
+
+/* ------------------------------ Turnstile on login ------------------------------ */
+
+function turnstileEnv(extra = {}) {
+  return {
+    MAILBOX: new MockKV(),
+    INBOX_PASSWORD: "s3cret",
+    TURNSTILE_SITE_KEY: "0x4AAA-site",
+    TURNSTILE_SECRET_KEY: "0x4AAA-secret",
+    ...extra,
+  };
+}
+
+// Answers Turnstile siteverify. `result` is true/false, or an Error to simulate a network failure.
+function mockSiteverify(result) {
+  const calls = [];
+  const previous = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    if (String(input) === "https://challenges.cloudflare.com/turnstile/v0/siteverify") {
+      calls.push(new URLSearchParams(init.body));
+      if (result instanceof Error) throw result;
+      return new Response(JSON.stringify({ success: result }), {
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return previous(input, init);
+  };
+  return {
+    calls,
+    restore() {
+      globalThis.fetch = previous;
+    },
+  };
+}
+
+function postLogin(env, fields, headers = {}) {
+  return worker.fetch(
+    new Request("http://localhost/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", ...headers },
+      body: new URLSearchParams(fields).toString(),
+    }),
+    env,
+  );
+}
+
+test("turnstile: off unless both site key and secret are set; the login page and login flow are unchanged", async () => {
+  const onlySite = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", TURNSTILE_SITE_KEY: "0x4AAA-site" };
+  const page = await worker.fetch(new Request("http://localhost/login"), onlySite);
+  const html = await page.text();
+  assert.doesNotMatch(html, /cf-turnstile/);
+  assert.equal(page.headers.get("content-security-policy").includes("challenges.cloudflare.com"), false);
+
+  const sv = mockSiteverify(true);
+  try {
+    const res = await postLogin(onlySite, { password: "s3cret" });
+    assert.equal(res.status, 303);
+    assert.equal(new URL(res.headers.get("location"), "http://localhost").pathname, "/");
+    assert.equal(sv.calls.length, 0, "no siteverify call when Turnstile is off");
+  } finally {
+    sv.restore();
+  }
+});
+
+test("turnstile: enabled login page shows the widget with the site key and allows only Cloudflare's challenge host", async () => {
+  const env = turnstileEnv();
+  const res = await worker.fetch(new Request("http://localhost/login"), env);
+  const html = await res.text();
+  assert.match(html, /class="cf-turnstile" data-sitekey="0x4AAA-site"/);
+  assert.match(html, /src="https:\/\/challenges\.cloudflare\.com\/turnstile\/v0\/api\.js"/);
+  assert.doesNotMatch(html, /0x4AAA-secret/, "the secret key must never be rendered");
+  const csp = res.headers.get("content-security-policy");
+  assert.match(csp, /script-src https:\/\/challenges\.cloudflare\.com/);
+  assert.match(csp, /frame-src 'self' https:\/\/challenges\.cloudflare\.com/);
+});
+
+test("turnstile: a missing or rejected token refuses login before the password is checked", async () => {
+  const env = turnstileEnv();
+  const sv = mockSiteverify(false);
+  try {
+    const noToken = await postLogin(env, { password: "s3cret" });
+    assert.equal(noToken.status, 303);
+    assert.match(noToken.headers.get("location"), /error=captcha/);
+    assert.equal(noToken.headers.get("set-cookie"), null);
+    assert.equal(sv.calls.length, 0, "no token means no siteverify call");
+
+    const rejected = await postLogin(env, { password: "s3cret", "cf-turnstile-response": "tok-bad" });
+    assert.match(rejected.headers.get("location"), /error=captcha/);
+    assert.equal(rejected.headers.get("set-cookie"), null);
+    assert.equal(sv.calls.length, 1);
+    assert.equal(sv.calls[0].get("secret"), "0x4AAA-secret");
+    assert.equal(sv.calls[0].get("response"), "tok-bad");
+
+    const page = await worker.fetch(new Request("http://localhost/login?error=captcha"), env);
+    assert.match(await page.text(), /人机验证失败/);
+  } finally {
+    sv.restore();
+  }
+});
+
+test("turnstile: a network failure to siteverify fails closed", async () => {
+  const env = turnstileEnv();
+  const sv = mockSiteverify(new Error("network down"));
+  try {
+    const res = await postLogin(env, { password: "s3cret", "cf-turnstile-response": "tok" });
+    assert.match(res.headers.get("location"), /error=captcha/);
+    assert.equal(res.headers.get("set-cookie"), null);
+  } finally {
+    sv.restore();
+  }
+});
+
+test("turnstile: a verified token still needs the right password; success sets the session cookie", async () => {
+  const env = turnstileEnv();
+  const sv = mockSiteverify(true);
+  try {
+    const wrong = await postLogin(env, { password: "nope", "cf-turnstile-response": "tok-ok" });
+    assert.match(wrong.headers.get("location"), /error=1/);
+    assert.equal(wrong.headers.get("set-cookie"), null);
+
+    const ok = await postLogin(env, { password: "s3cret", "cf-turnstile-response": "tok-ok" }, { "CF-Connecting-IP": "203.0.113.7" });
+    assert.equal(ok.status, 303);
+    assert.match(ok.headers.get("set-cookie"), /inbox_session=/);
+    assert.match(ok.headers.get("set-cookie"), /HttpOnly/);
+    assert.equal(sv.calls.length, 2);
+    assert.equal(sv.calls[1].get("remoteip"), "203.0.113.7");
+  } finally {
+    sv.restore();
   }
 });
 
