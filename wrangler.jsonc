@@ -19,6 +19,7 @@
     "FORWARD_TO": "",
     "CF_ACCOUNT_ID": "",
     "CF_ZONE_ID": "",
+    "TURNSTILE_ENABLED": "false",
     "TURNSTILE_SITE_KEY": ""
   }
 }

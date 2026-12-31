@@ -22,8 +22,9 @@ import PostalMime from "postal-mime";
  *                  Worker custom domain. Never displayed. See README.
  * - CF_ACCOUNT_ID  (var, optional) account id; discovered from the zone if empty
  * - CF_ZONE_ID     (var, optional) zone id; looked up by domain if empty
- * - TURNSTILE_SITE_KEY (var, optional) with TURNSTILE_SECRET_KEY (secret) turns on
- *                  Turnstile on the login page. Both must be set. See README.
+ * - TURNSTILE_ENABLED (var, optional) master switch for Turnstile on the login page.
+ *                  Only "true" turns it on, and only with TURNSTILE_SITE_KEY (var)
+ *                  and TURNSTILE_SECRET_KEY (secret) also set. See README.
  */
 
 const KEY_PREFIX = "mail:";
@@ -996,9 +997,9 @@ const TURNSTILE_HOST = "https://challenges.cloudflare.com";
 const TURNSTILE_SCRIPT = `${TURNSTILE_HOST}/turnstile/v0/api.js`;
 const TURNSTILE_VERIFY_URL = `${TURNSTILE_HOST}/turnstile/v0/siteverify`;
 
-// On only when both the site key (var) and the secret key (secret) are set.
+// Off unless TURNSTILE_ENABLED is "true" AND both the site key (var) and the secret key (secret) are set.
 function turnstileEnabled(env) {
-  return Boolean(env?.TURNSTILE_SITE_KEY && env?.TURNSTILE_SECRET_KEY);
+  return env?.TURNSTILE_ENABLED === "true" && Boolean(env?.TURNSTILE_SITE_KEY && env?.TURNSTILE_SECRET_KEY);
 }
 
 // Fails closed: a missing token, a rejected token, or a network error all

@@ -1255,6 +1255,7 @@ function turnstileEnv(extra = {}) {
   return {
     MAILBOX: new MockKV(),
     INBOX_PASSWORD: "s3cret",
+    TURNSTILE_ENABLED: "true",
     TURNSTILE_SITE_KEY: "0x4AAA-site",
     TURNSTILE_SECRET_KEY: "0x4AAA-secret",
     ...extra,
@@ -1294,21 +1295,27 @@ function postLogin(env, fields, headers = {}) {
   );
 }
 
-test("turnstile: off unless both site key and secret are set; the login page and login flow are unchanged", async () => {
-  const onlySite = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", TURNSTILE_SITE_KEY: "0x4AAA-site" };
-  const page = await worker.fetch(new Request("http://localhost/login"), onlySite);
-  const html = await page.text();
-  assert.doesNotMatch(html, /cf-turnstile/);
-  assert.equal(page.headers.get("content-security-policy").includes("challenges.cloudflare.com"), false);
+test("turnstile: off unless TURNSTILE_ENABLED is true and both site key and secret are set; the login page and login flow are unchanged", async () => {
+  const onlySite = { MAILBOX: new MockKV(), INBOX_PASSWORD: "s3cret", TURNSTILE_ENABLED: "true", TURNSTILE_SITE_KEY: "0x4AAA-site" };
+  const switchedOff = { ...turnstileEnv(), TURNSTILE_ENABLED: "false" };
+  const noSwitch = { ...turnstileEnv() };
+  delete noSwitch.TURNSTILE_ENABLED;
 
-  const sv = mockSiteverify(true);
-  try {
-    const res = await postLogin(onlySite, { password: "s3cret" });
-    assert.equal(res.status, 303);
-    assert.equal(new URL(res.headers.get("location"), "http://localhost").pathname, "/");
-    assert.equal(sv.calls.length, 0, "no siteverify call when Turnstile is off");
-  } finally {
-    sv.restore();
+  for (const env of [onlySite, switchedOff, noSwitch]) {
+    const page = await worker.fetch(new Request("http://localhost/login"), env);
+    const html = await page.text();
+    assert.doesNotMatch(html, /cf-turnstile/);
+    assert.equal(page.headers.get("content-security-policy").includes("challenges.cloudflare.com"), false);
+
+    const sv = mockSiteverify(true);
+    try {
+      const res = await postLogin(env, { password: "s3cret" });
+      assert.equal(res.status, 303);
+      assert.equal(new URL(res.headers.get("location"), "http://localhost").pathname, "/");
+      assert.equal(sv.calls.length, 0, "no siteverify call when Turnstile is off");
+    } finally {
+      sv.restore();
+    }
   }
 });
 

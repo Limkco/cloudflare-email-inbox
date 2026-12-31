@@ -186,12 +186,14 @@ Hello from local test.'
 
 ### 登录页 Turnstile 人机验证（可选）
 
-默认关闭。只有同时配置 `TURNSTILE_SITE_KEY`（变量）和 `TURNSTILE_SECRET_KEY`（secret）时，登录页才会显示 Turnstile 组件，并在服务端校验 token。校验失败、token 缺失或校验请求出错，都会拒绝登录，且不会检查密码。两者缺一个时，登录页与之前完全一致。
+默认关闭（`wrangler.jsonc` 中 `TURNSTILE_ENABLED` 为 `"false"`）。只有 `TURNSTILE_ENABLED` 为 `"true"`，并且同时配置了 `TURNSTILE_SITE_KEY`（变量）和 `TURNSTILE_SECRET_KEY`（secret）时，登录页才会显示 Turnstile 组件，并在服务端校验 token。校验失败、token 缺失或校验请求出错，都会拒绝登录，且不会检查密码。开关为关闭或密钥缺失时，登录页与之前完全一致。
+
+要关闭功能：把 `TURNSTILE_ENABLED` 改回 `"false"` 并重新部署即可，代码和密钥都可以保留。
 
 开通步骤：
 
 1. 打开 Cloudflare 控制台 → **Turnstile** → **Add widget**。Hostname 填写收件箱的域名，例如 `ems.[xx.com]`。Widget mode 选择 Managed。
-2. 复制 **Site Key**，设置为变量 `TURNSTILE_SITE_KEY`。可以写在 `wrangler.jsonc` 的 `vars` 中，也可以在 Workers 控制台的 Variables 中设置。
+2. 复制 **Site Key**，设置为变量 `TURNSTILE_SITE_KEY`。可以写在 `wrangler.jsonc` 的 `vars` 中，也可以在 Workers 控制台的 Variables 中设置。同时把 `TURNSTILE_ENABLED` 设为 `"true"`。
 3. 复制 **Secret Key**，在项目目录执行 `npx wrangler secret put TURNSTILE_SECRET_KEY` 并粘贴。
 4. 执行 `npx wrangler deploy` 重新部署，然后打开 `https://ems.[xx.com]/login`，确认出现验证组件。
 
